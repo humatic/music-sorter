@@ -24,6 +24,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2061,6 +2062,7 @@ def show_plan(db, args):
 
 
 # ---------------------------------------------------------------- verify
+SKIPPED = "you skipped it"
 CLUTTER = {".ds_store", "thumbs.db", "desktop.ini"}
 
 
@@ -2102,7 +2104,7 @@ def verify_file(path, known):
                 why = problem or "another version of this song is in the library, not this one"
             elif status != "duplicate":
                 why = {
-                    "skipped": "you skipped it",
+                    "skipped": SKIPPED,
                     "error": f"it failed: {data.get('error', '')}",
                 }.get(status, "not reviewed yet")
         return why
@@ -2184,6 +2186,14 @@ def cmd_verify(db, args):
     style = "bold green" if verified else "bold red"
     say()
     console.print(Panel(text, title=title, border_style=style, padding=(1, 2)))
+    skipped = [f for f, why in problems if why == SKIPPED]
+    if skipped:
+        command = ["music-sort", "run", str(skipped[0]), "--rescan"]
+        if store.load_config().get("library") != db.name:
+            command += ["-l", db.name]
+        quote = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        say(f"\nYou skipped {files(len(skipped))}. To review one again, for example:")
+        console.print(Text(quote(command)), soft_wrap=True)  # in one piece, to copy
     return 0 if verified else 1
 
 

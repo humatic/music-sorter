@@ -1,3 +1,4 @@
+import shlex
 import shutil
 import subprocess
 import sys
@@ -147,3 +148,19 @@ def test_verify_notices_a_library_inside_the_folder(tmp_path, filed, verify):
 def test_nothing_is_not_verified(tmp_path, filed, verify):
     (tmp_path / "empty").mkdir()
     assert verify(tmp_path / "empty")[0] == 1
+
+
+def test_verify_says_how_to_get_a_skipped_song_back(tmp_path, filed, verify, make_wav, capsys):
+    _, _, db = filed
+    skipped = make_wav(tmp_path / "in" / "it's this one.wav")
+    db.put(skipped, skipped.stat(), store.content_hash(skipped), "skipped", {})
+
+    def command():
+        capsys.readouterr()
+        assert verify()[0] == 1
+        return shlex.split(capsys.readouterr().out.splitlines()[-1])
+
+    expected = ["music-sort", "run", str(skipped), "--rescan"]
+    assert command() == [*expected, "-l", str(db.lib)]
+    store.save_config({"library": str(db.lib)})
+    assert command() == expected

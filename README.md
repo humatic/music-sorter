@@ -62,6 +62,7 @@ music-sort verify ~/Downloads/unsorted
 
 This compares the audio of every song with its copy in the library, byte for byte, and checks the tags. It
 says VERIFIED only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
+To review a skipped song again, use `music-sort run FILE --rescan`.
 
 `run` does two steps at once. To do them apart, use `music-sort scan` to identify files unattended, such as
 overnight, and `music-sort review` to go through them later.
