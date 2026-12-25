@@ -46,6 +46,15 @@ artist's or album's own folder once there are enough songs for one.
 Files that fail are tried again. If some still don't work, you get a clear notice at the end, and a list in
 `~/.music-sorter/failed.txt`. Run the same command again to retry them.
 
+Before you delete or move the originals, check that everything arrived:
+
+```bash
+music-sort verify ~/Music -l ~/Sorted
+```
+
+This compares the audio of every song with its copy in the library, byte for byte, and checks the tags. It
+says SAFE only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
+
 See `music-sort --help` for the individual steps and options.
 
 ## AI

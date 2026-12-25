@@ -6,6 +6,7 @@ cache.db      fingerprints, lookups and cover art; safe to delete
 plan.txt      what the last build did, or was going to do
     failed.txt    what failed in the last run, if anything did
     errors.log    details of unexpected errors
+    verify.txt    what the last verify found
 """
 
 import hashlib

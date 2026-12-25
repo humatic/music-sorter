@@ -6,6 +6,7 @@ music-sort - identify, review, tag and file a messy music collection.
     music-sort scan  PATH... -l LIBRARY       identify files (unattended)
     music-sort review -l LIBRARY              confirm matches; saves each one
     music-sort build  -l LIBRARY [--dry-run]  copy, tag and file
+    music-sort verify PATH... -l LIBRARY      check that every file is safely in the library
 
 Your original files are only ever read. Everything is written to LIBRARY.
 Progress is saved after every file, so you can stop with Ctrl-C and rerun.
@@ -17,6 +18,7 @@ Optional: Ollama, used to decipher messy names and to check every match
 import argparse
 import base64
 import collections
+import concurrent.futures
 import difflib
 import json
 import os
@@ -44,6 +46,7 @@ from rich.table import Column, Table
 from rich.text import Text
 
 from music_sorter import store
+from music_sorter.audio import audio_hash
 from music_sorter.jobs import Fatal, Gate, Jobs, NetError, Saver, console, doing, notices
 from music_sorter.screen import Screen
 from music_sorter.store import DB, Cache, content_hash
@@ -1762,8 +1765,8 @@ def write_tags(path, m, art):
             ]
     elif isinstance(t, (asf.ASFTags, apev2.APEv2)):
         for k, name in (ASF_MAP if isinstance(t, asf.ASFTags) else APE_MAP).items():
-            if name in t:
-                del t[name]
+            for old in {k for k in t.keys() if k.lower() == name.lower()}:
+                del t[old]  # some programs write "title" next to "Title"
             if vals[k]:
                 t[name] = vals[k]
     else:  # FLAC, Ogg, Opus
@@ -2025,6 +2028,132 @@ def cmd_build(db, args):
     return report_failures(db)
 
 
+# ---------------------------------------------------------------- verify
+CLUTTER = {".ds_store", "thumbs.db", "desktop.ini"}
+
+
+def check_copy(path, lib_path, meta):
+    """What is wrong with the copy of a file in the library, or None if it's good."""
+    copy = Path(lib_path)
+    if not copy.is_file():
+        return f"its copy is missing: {copy}"
+    if copy.samefile(path):
+        return f"its copy is only a link to it: {copy}"
+    if audio_hash(path) != audio_hash(copy):
+        return f"the audio of its copy is different: {copy}"
+
+    def plain(text):
+        return unicodedata.normalize("NFC", str(text or "")).strip()
+
+    tags = read_file(copy)
+    wrong = [k for k in ("title", "artist", "album") if plain(tags[k]) != plain(meta.get(k))]
+    if wrong:
+        return f"its copy has another {' and '.join(wrong)} than you accepted: {copy}"
+    return None
+
+
+def verify_file(path, known):
+    """Why a file isn't safely in the library, or None if it is. `known` maps hashes to rows."""
+    try:
+        rows = known.get(content_hash(path))
+        if not rows:
+            return "never identified, or changed since"
+        why = "a duplicate of a file that was not accepted"
+        for status, data, lib_path, problem in rows:
+            if status == "approved" and lib_path:
+                why = check_copy(path, lib_path, data["meta"])
+                if why is None:
+                    return None
+            elif status == "approved":
+                why = problem or "another version of this song is in the library, not this one"
+            elif status != "duplicate":
+                why = {
+                    "skipped": "you skipped it",
+                    "error": f"it failed: {data.get('error', '')}",
+                }.get(status, "not reviewed yet")
+        return why
+    except Exception as e:
+        return f"could not be checked: {explain(e)}"
+
+
+def cmd_verify(db, args):
+    """Compare the originals with the library. Only reads, and goes by what is on the disk."""
+    songs, others, problems = [], [], []
+    for p in dict.fromkeys(Path(p).expanduser().resolve() for p in args.paths):
+        if not p.exists():
+            raise Fatal(f"No such file or folder: {p}")
+        if p == db.lib or db.lib in p.parents:
+            raise Fatal(f"{p} is in the library itself. Give the folder with the originals.")
+        if p in db.lib.parents:
+            problems.append((db.lib, "THE LIBRARY ITSELF is inside this folder"))
+        found = [p] if p.is_file() else []
+        for folder, inside, names in os.walk(
+            p, onerror=lambda e: problems.append((Path(e.filename), f"can't be read: {e.strerror}"))
+        ):
+            inside[:] = [name for name in inside if Path(folder, name) != db.lib]
+            found += [Path(folder, name) for name in names]
+        for f in found:
+            if f.name.lower() in CLUTTER or f.name.startswith("._"):
+                continue
+            kind = f.suffix.lower()
+            if kind in AUDIO:
+                songs.append(f)
+            elif kind in UNSUPPORTED:
+                problems.append((f, "this format is not supported, so it was not copied"))
+            else:
+                others.append(f)
+    songs = sorted(dict.fromkeys(songs))
+    known = collections.defaultdict(list)
+    for digest, status, data, lib_path, problem in db.run(
+        "SELECT hash,status,data,lib_path,problem FROM files WHERE library=? AND hash IS NOT NULL",
+        db.name,
+    ):
+        known[digest].append((status, json.loads(data), lib_path, problem))
+
+    with Progress(console=console, transient=True) as progress:
+        task = progress.add_task("Verifying", total=len(songs))
+        pool = concurrent.futures.ThreadPoolExecutor(WORKERS)
+        try:
+            for f, why in zip(songs, pool.map(lambda f: verify_file(f, known), songs)):
+                if why:
+                    problems.append((f, why))
+                progress.advance(task)
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+    bad = {f for f, _ in problems}
+    good = sum(f not in bad for f in songs)
+    path = store.home() / "verify.txt"
+    lines = [f"Library: {db.lib}", f"Verified: {good} of {len(songs)} songs", ""]
+    lines += [f"NOT SAFE\t{f}\t{why}" for f, why in problems]
+    lines += [f"NOT MUSIC\t{f}" for f in others]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="replace")
+
+    safe_now = bool(songs) and not problems
+    text = Text()
+    if safe_now:
+        text.append(f"Verified {good} of {good} songs: identical audio, and the right tags.")
+    else:
+        text.append(f"{good} of {len(songs)} songs are safely in the library.\n\n")
+        for f, why in problems[:15]:
+            text.append(f"{f.name}\n").append(f"    {why}\n", "dim")
+        if len(problems) > 15:
+            text.append(f"... and {len(problems) - 15} more\n")
+        text.append("\nTo save a bad copy again, delete it from the library and use 'run'.")
+    if others:
+        kinds = collections.Counter(f.suffix.lower() or "no extension" for f in others)
+        listed = ", ".join(f"{n} {kind}" for kind, n in kinds.most_common(6))
+        text.append("\n\nNot music, so not in the library: ", "yellow")
+        text.append(f"{files(len(others))} ({listed}).", "yellow")
+        text.append(" Keep any you still want.", "yellow")
+    text.append(f"\n\nFull list: {path}", "dim")
+    title = "SAFE: the original songs can go" if safe_now else "NOT SAFE to delete the originals"
+    style = "bold green" if safe_now else "bold red"
+    say()
+    console.print(Panel(text, title=title, border_style=style, padding=(1, 2)))
+    return 0 if safe_now else 1
+
+
 # ---------------------------------------------------------------- setup check
 SAMPLES = [  # messy names, and what the AI should make of them
     ("Downloads/03_-_daft_punk_-_one_more_time_(Official_Video).mp3", "Daft Punk", "One More Time"),
@@ -2117,8 +2246,8 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("command", choices=["check", "run", "scan", "review", "build"])
-    ap.add_argument("paths", nargs="*", help="files or folders to scan")
+    ap.add_argument("command", choices=["check", "run", "scan", "review", "build", "verify"])
+    ap.add_argument("paths", nargs="*", help="files or folders to scan or verify")
     ap.add_argument("-l", "--library", help="where the organized library goes")
     ap.add_argument("--key", help="AcoustID application key (remembered after first use)")
     ap.add_argument(
@@ -2143,18 +2272,22 @@ def main():
     CONTACT = saved.get("contact") or CONTACT
     args.key = args.key or os.environ.get("ACOUSTID_KEY") or saved.get("key")
     args.model = args.model or saved.get("model")
-    if args.ai != "off" and args.command != "build":
+    if args.ai != "off" and args.command not in ("build", "verify"):
         choose_model(args.model)
     try:
         if args.command == "check":
             return cmd_check(args)
         if not args.library:
             ap.error("please say where the library goes, with -l FOLDER")
-        if args.command in ("run", "scan") and not args.paths:
-            ap.error("please give at least one file or folder to scan")
+        if args.command in ("run", "scan", "verify") and not args.paths:
+            ap.error("please give at least one file or folder")
+        if args.command == "verify" and not Path(args.library).expanduser().is_dir():
+            raise Fatal(f"No such library: {args.library}")
         db = DB(args.library)
         if args.command == "scan":
             return cmd_scan(db, args)
+        if args.command == "verify":
+            return cmd_verify(db, args)
         if args.command == "build":
             return cmd_build(db, args)
         return cmd_review(db, args, scan=args.command == "run")
