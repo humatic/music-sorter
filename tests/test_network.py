@@ -19,6 +19,7 @@ URL = "https://musicbrainz.org/x"
 def server(monkeypatch):
     """Answers requests with server.answer(url), and notes when they came."""
     monkeypatch.setattr(cli, "_gates", {})
+    monkeypatch.setattr(jobs, "notices", {})
     monkeypatch.setattr(jobs, "BACKOFF", (0.01, 0.02, 0.03))
     monkeypatch.setattr(cli, "BACKOFF", (0.01, 0.02, 0.03))
     server = SimpleNamespace(calls=[], at_once=0, most=0, answer=lambda url: b"ok")
@@ -48,30 +49,52 @@ def worker(monkeypatch):
     monkeypatch.setattr(jobs._here, "job", jobs.Job("a song"), raising=False)
 
 
-def test_schedule(monkeypatch):
-    """1, 2, 5, 10, 30, 30... seconds, and the end after 10 minutes."""
+@pytest.fixture
+def clock(monkeypatch):
+    monkeypatch.setattr(jobs, "notices", {})
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    gate, pauses = jobs.Gate(), []
+    return clock
+
+
+def fail(gate, began, **more):
+    return gate.failed("MusicBrainz", began, "HTTP 503", **more)
+
+
+def test_outage(clock):
+    """After four failures in a row: 1, 2, 5, 10, 30, 30... seconds. The end after 10 minutes."""
+    gate, pauses, warned = jobs.Gate(), [], []
+    assert [fail(gate, clock.now) for _ in range(3)] == [False] * 3
+    assert gate.free_at == 0
     with pytest.raises(jobs.Fatal, match="MusicBrainz has not worked for 10 minutes.*HTTP 503"):
-        while True:
-            gate.failed("MusicBrainz", clock.now, "HTTP 503")
+        while fail(gate, clock.now):
             pauses.append(gate.free_at - clock.now)
+            warned.append(bool(jobs.notices))
             clock.now = gate.free_at
     assert pauses[:8] == [1, 2, 5, 10, 30, 30, 30, 30]
     assert sum(pauses) == 600
+    assert warned[:7] == [False] * 4 + [True] * 3  # only once it has lasted
 
-    # one answer, and it starts again from the beginning
     gate.worked("MusicBrainz")
-    assert not jobs.notices
-    gate.failed("MusicBrainz", clock.now, "HTTP 503")
-    assert gate.free_at - clock.now == 1
-    # what was sent before that failure doesn't count as another one
-    gate.failed("MusicBrainz", clock.now - 5, "HTTP 503")
-    assert gate.failures == 1
-    # the service may ask for more time
+    assert not jobs.notices and not gate.out
+
+
+def test_what_counts_as_a_failure_in_a_row(clock):
+    gate = jobs.Gate()
+    for _ in range(9):  # busy, but some get through
+        assert not any(fail(gate, clock.now) for _ in range(3))
+        clock.now += 1
+        gate.worked("MusicBrainz")
+    fail(gate, clock.now - 1)  # sent before the last one that got through
+    assert gate.failures == 0
+
+    # four requests that time out together are an outage, but a fifth doesn't make it worse
+    began, clock.now = clock.now, clock.now + 20
+    assert [fail(gate, began + n) for n in range(4)] == [False] * 3 + [True]
+    assert fail(gate, began + 4)
+    assert gate.failures == 4
     clock.now += 1
-    gate.failed("MusicBrainz", clock.now, "HTTP 503", asked=90)
+    fail(gate, clock.now, asked=90)  # the service may ask for more time
     assert gate.free_at - clock.now == 90
 
 
@@ -113,7 +136,7 @@ def test_one_bad_request_does_not_stop_the_rest(server, worker):
     server.answer = answer
     with pytest.raises(cli.NetError):
         http(URL + "/bad")
-    assert len(server.calls) == 5
+    assert len(server.calls) == cli.PATIENCE + 1
     assert http(URL) == b"ok"
 
 
@@ -139,6 +162,16 @@ def run(monkeypatch, tmp_path, make_wav, server):
         return cli.main(), cli.DB(lib)
 
     return run
+
+
+def test_a_busy_service_only_delays_its_own_requests(server, run, monkeypatch):
+    """One in three is turned down, but nobody else waits and there is no warning."""
+    held = []
+    monkeypatch.setattr(jobs.Gate, "hold", lambda *a: held.append(a))
+    server.answer = lambda url: 503 if len(server.calls) % 3 == 0 else b"ok"
+    code, db = run("scan")
+    assert code == 0 and len(db.rows("pending")) == 8
+    assert not held and not any("down" in name for name in jobs.notices)
 
 
 def test_a_run_survives_an_outage(server, run):

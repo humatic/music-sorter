@@ -15,6 +15,8 @@ from rich.text import Text
 
 SLOW = 15  # seconds on one step before it is highlighted
 BACKOFF = (1, 2, 5, 10, 30)  # seconds before each new try; the last one repeats
+OUTAGE = 4  # failures in a row, by any of the workers, before they all wait
+WARN = 30  # seconds: the user is told about outages that last at least this long
 GIVE_UP = 600  # seconds without any answer from a service before everything stops
 
 console = Console(highlight=False)
@@ -54,7 +56,8 @@ def in_background():
 class Gate:
     """Spaces out calls to one service. What the user is waiting for goes before the workers.
 
-    When the service has a problem, all the workers wait together, and then only one of them
+    A busy service turns down a request now and then, which only delays that request. When
+    nothing gets through any more, all the workers wait together, and then only one of them
     tries it, until it works again.
     """
 
@@ -83,7 +86,7 @@ class Gate:
             finally:
                 self.urgent -= urgent
             self.free_at = time.monotonic() + gap
-            alone = alone or self.failures > 0
+            alone = alone or self.out
             self.taken = alone
             self.why = ""
         try:
@@ -106,29 +109,42 @@ class Gate:
             self.worked_at = time.monotonic()
             notices.pop(f"{service} is down", None)
 
+    @property
+    def out(self):
+        """Whether the service is out of order, rather than just busy now and then."""
+        return self.failures >= OUTAGE
+
     def failed(self, service, began, problem, asked=0):
-        """Wait longer after every failure in a row. Raises Fatal when it has been too long."""
+        """Note a failure. In an outage, makes everyone wait, longer each time, and returns True.
+
+        Raises Fatal when it has been too long.
+        """
         with self.cond:
+            if began < (self.failed_at if self.out else self.worked_at):
+                return self.out  # it was sent before what we know now, so it says nothing new
             now = time.monotonic()
-            if self.failures and began < self.failed_at:
-                return  # it was sent before we knew, so it says nothing new
             if not self.failures:
                 self.down_since = now
+            self.failures += 1
+            self.failed_at = now
             down = now - self.down_since
             if down >= GIVE_UP:
+                notices.pop(f"{service} is down", None)
                 raise Fatal(
                     f"{service} has not worked for {round(down / 60)} minutes. "
                     f"The last problem: {problem}"
                 )
-            pause = max(BACKOFF[min(self.failures, len(BACKOFF) - 1)], asked)
+            if not self.out:
+                return False
+            pause = max(BACKOFF[min(self.failures - OUTAGE, len(BACKOFF) - 1)], asked)
             pause = min(pause, GIVE_UP - down)
-            self.failures += 1
-            self.failed_at = now
             self.hold(pause, "waiting to try again")
-            so_far = f", {down / 60:.0f} min so far" if down >= 60 else ""
-            notices[f"{service} is down"] = (
-                f"{service} has a problem{so_far}. Next try in {pause:.0f}s"
-            )
+            if down + pause >= WARN:
+                so_far = f"{down:.0f}s" if down < 60 else f"{down / 60:.0f} min"
+                notices[f"{service} is down"] = (
+                    f"{service} has not worked for {so_far}. Next try in {pause:.0f}s"
+                )
+            return True
 
     def reset(self):
         """Forget past problems, to start afresh."""

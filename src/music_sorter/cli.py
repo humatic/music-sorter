@@ -101,6 +101,7 @@ SERVICES = {
     "api.acoustid.org": "AcoustID",
     "coverartarchive.org": "Cover Art Archive",
 }
+PATIENCE = 7  # times that a request is tried again while others get through
 _gates = {}
 _ui = {"cache": None}
 CONTACT = "https://github.com/humatic/music-sorter"  # unless the user gives another
@@ -119,7 +120,7 @@ def http(url, data=None, timeout=20, gap=0.0, tries=None, alone=False):
     if data and data[:1] == b"{":
         req.add_header("Content-Type", "application/json")
     patient = tries is None and in_background()
-    failed_at, only_this = None, 0
+    failed_at, only_this = None, 0  # failures of this request while others got through
     for n in itertools.count(1):
         with gate.turn(service, gap, alone), doing(service):
             began, asked = time.monotonic(), 0
@@ -144,14 +145,16 @@ def http(url, data=None, timeout=20, gap=0.0, tries=None, alone=False):
                 if n >= (tries or 4):
                     raise NetError(problem)
                 pause = max(BACKOFF[min(n, len(BACKOFF)) - 1], min(asked, 30))
-                gate.hold(pause, "waiting to try again")
-                continue
-            # If other requests get through, then the problem is with this one
-            only_this += failed_at is not None and gate.worked_at > failed_at
-            if only_this >= 4:
-                raise NetError(problem)
-            failed_at = time.monotonic()
-            gate.failed(service, began, problem, asked)
+            else:
+                only_this += failed_at is not None and gate.worked_at > failed_at
+                failed_at = time.monotonic()
+                if gate.failed(service, began, problem, asked):
+                    continue  # the gate makes everyone wait
+                if only_this >= PATIENCE:
+                    raise NetError(problem)
+                pause = max(BACKOFF[min(only_this, len(BACKOFF) - 1)], asked)
+        with doing(service, "busy, trying again", waiting=True):
+            time.sleep(pause)
 
 
 def mb(path, **params):

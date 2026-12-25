@@ -66,8 +66,9 @@ time; the same command carries on where you left off. The keys are at the bottom
 
 Each song is copied, tagged and filed as soon as you accept it, and `z` undoes that.
 
-If a service such as MusicBrainz is down or busy, it is tried again after 1, 2, 5, 10 and then every 30
-seconds. After 10 minutes without an answer, the run stops and tells you.
+Services such as MusicBrainz are often too busy to answer a request. It is then tried again after a while,
+as the other files carry on. If nothing gets through at all, everything waits, for up to 30 seconds at a
+time. After 10 minutes of that, the run stops and tells you.
 
 Files that fail are tried again. If some still don't work, you get a clear notice at the end, and a list in
 `~/.music-sorter/failed.txt`. Run the same command again to retry them.
