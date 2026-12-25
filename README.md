@@ -36,8 +36,30 @@ Scan, review and build a library:
 music-sort run ~/Music -l ~/Sorted
 ```
 
-See `music-sort --help` for the individual steps and options. If [Ollama](https://ollama.com/) is
-running, it is used to decipher messy file names.
+Files are identified in the background, and each one comes up for review as soon as it is ready. Press
+Enter to accept a match, or `r` to send it back for another try, with a hint if you have one. Quit at any
+time; the same command carries on where you left off. Nothing is copied until the end, when you confirm
+the planned folders.
+
+See `music-sort --help` for the individual steps and options.
+
+## AI
+
+If [Ollama](https://ollama.com/) is running, a local model reads every file's name and tags, and checks
+every match. A match only counts as strong if the sound, the names and the AI all agree.
+
+```bash
+ollama pull gemma4:12b
+music-sort check --model gemma4:12b
+```
+
+`check` shows how accurately and how fast the model reads a few messy names, so you can compare models.
+The last one you give is remembered. Use `--ai off` to do without.
+
+## If it is slow
+
+While it works, you see which service each file is waiting for, and at the end the average time spent on
+each. MusicBrainz allows one request per second, so a few seconds per file is normal.
 
 ## Develop
 

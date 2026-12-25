@@ -15,7 +15,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "http", no_network)
     monkeypatch.setattr(cli, "CONFIG", tmp_path / "config.json")
     monkeypatch.setattr(cli, "CONTACT", cli.CONTACT)
-    monkeypatch.setattr(cli, "_model", {})
+    monkeypatch.setattr(cli, "_ai", {"name": None, "all": [], "failures": 0, "error": ""})
+    monkeypatch.setattr(cli, "_ui", {"jobs": None, "prompt": None})
+    monkeypatch.setattr(cli, "notices", {})
     monkeypatch.delenv("ACOUSTID_KEY", raising=False)
 
 

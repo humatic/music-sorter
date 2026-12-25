@@ -5,7 +5,11 @@ description = "Identify, review, tag and file a messy music collection."
 readme = "README.md"
 authors = [{name = "Robert Taylor", email = "robert@humaticlabs.com"}]
 requires-python = ">=3.9"
-dependencies = ["mutagen>=1.47"]
+dependencies = [
+    "mutagen>=1.47",
+    "prompt-toolkit>=3.0.52",
+    "rich>=15.0.0",
+]
 
 [project.scripts]
 music-sort = "music_sorter.cli:main"
