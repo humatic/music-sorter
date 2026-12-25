@@ -3,7 +3,7 @@
 config.json   settings: key, contact, model and default library
 state.db      progress for every library
 cache.db      fingerprints, lookups and cover art; safe to delete
-plan.txt      what the last build did, or was going to do
+plan.txt      the plan that the last --dry-run showed
     failed.txt    what failed in the last run, if anything did
     errors.log    details of unexpected errors
     verify.txt    what the last verify found

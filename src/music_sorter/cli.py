@@ -4,8 +4,7 @@ music-sort - identify, review, tag and file a messy music collection.
     music-sort check                          test your setup
     music-sort run   PATH... -l LIBRARY       identify and review together
     music-sort scan  PATH... -l LIBRARY       identify files (unattended)
-    music-sort review -l LIBRARY              confirm matches; saves each one
-    music-sort build  -l LIBRARY [--dry-run]  copy, tag and file
+    music-sort review -l LIBRARY              review what was scanned; saves each one
     music-sort verify PATH... -l LIBRARY      check that every file is in the library
 
 To leave out -l, save a default library once:  music-sort check -l LIBRARY
@@ -43,8 +42,8 @@ from rich import box
 from rich.console import Group
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
-from rich.table import Column, Table
+from rich.progress import Progress
+from rich.table import Table
 from rich.text import Text
 
 from music_sorter import store
@@ -1024,13 +1023,6 @@ def cmd_scan(db, args):
 BULK = 5  # strong matches waiting before they are offered as one list
 
 
-def ask(prompt):
-    try:
-        return input(prompt).strip()
-    except EOFError:
-        raise KeyboardInterrupt
-
-
 def clock(seconds):
     return f"{int(seconds // 60)}:{int(seconds % 60):02d}" if seconds else "?"
 
@@ -1503,7 +1495,7 @@ def cmd_review(db, args, scan=False):
     if stopped:
         say("\nStopped. Everything so far is saved; run the same command to carry on.")
     elif args.dry_run:
-        cmd_build(db, args)
+        show_plan(db, args)
     return code
 
 
@@ -1802,7 +1794,7 @@ def write_tags(path, m, art):
     f.save()
 
 
-# ---------------------------------------------------------------- step 3: build
+# ---------------------------------------------------------------- step 3: file
 Step = collections.namedtuple("Step", "kind path data old dest sig built")
 Plan = collections.namedtuple("Plan", "songs folders steps dupes")
 
@@ -1974,11 +1966,12 @@ def take_out(db, args, path, lib_path, built):
     return 1
 
 
-def cmd_build(db, args):
+def show_plan(db, args):
+    """What the next run without --dry-run would do."""
     plan = plan_library(db, args)
     if not plan.songs:
         say("\nNothing accepted yet.")
-        return 0
+        return
     table = Table(title=f"Library: {plan.songs} songs", title_justify="left")
     table.add_column("Folder", overflow="fold")
     table.add_column("Songs", justify="right")
@@ -2004,33 +1997,6 @@ def cmd_build(db, args):
     if plan.dupes:
         say(f"{len(plan.dupes)} duplicates left out (use --keep-duplicates to include them).")
     say(f"Full list: {path}")
-    if args.dry_run or not plan.steps:
-        return 0
-    copies = [s.path for s in plan.steps if s.kind == "copy" and s.path.exists()]
-    need = sum(p.stat().st_size for p in copies)
-    if need * 1.05 > shutil.disk_usage(db.lib).free:
-        raise Fatal(f"Not enough free space: about {need / 1e9:.1f} GB is needed.")
-    if ask("\nGo ahead? [y/N] ").lower() not in ("y", "yes"):
-        say("Nothing changed.")
-        return 0
-    columns = (
-        TextColumn("Building"),
-        BarColumn(bar_width=30),
-        MofNCompleteColumn(),
-        TextColumn(
-            "{task.description}",
-            style="dim",
-            markup=False,
-            table_column=Column(ratio=1, no_wrap=True, overflow="ellipsis"),
-        ),
-    )
-    with Progress(*columns, console=console, expand=True, transient=True) as progress:
-        task = progress.add_task("", total=kinds["copy"] + kinds["move"], completed=-1)
-        added, _ = apply_plan(
-            db, args, plan, lambda text: progress.update(task, advance=1, description=text)
-        )
-    say(f"\nDone: {added} songs added to {db.lib}. Originals untouched.")
-    return report_failures(db)
 
 
 # ---------------------------------------------------------------- verify
@@ -2255,7 +2221,7 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("command", choices=["check", "run", "scan", "review", "build", "verify"])
+    ap.add_argument("command", choices=["check", "run", "scan", "review", "verify"])
     ap.add_argument("paths", nargs="*", help="files or folders to scan or verify")
     ap.add_argument("-l", "--library", help="library folder ('check' saves it as the default)")
     ap.add_argument("--key", help="AcoustID application key (remembered after first use)")
@@ -2269,7 +2235,7 @@ def main():
     ap.add_argument("--artist-min", type=int, default=ARTIST_MIN)
     ap.add_argument("--keep-duplicates", action="store_true")
     ap.add_argument("--no-art", action="store_true", help="don't download cover art")
-    ap.add_argument("--dry-run", action="store_true", help="show the plan only")
+    ap.add_argument("--dry-run", action="store_true", help="review without saving; show the plan")
     args = ap.parse_args()
     saved = store.load_config()
     given = {"key": args.key, "contact": args.contact, "model": args.model}
@@ -2285,7 +2251,7 @@ def main():
     args.model = args.model or saved.get("model")
     default = not args.library and saved.get("library")
     args.library = args.library or default
-    if args.ai != "off" and args.command not in ("build", "verify"):
+    if args.ai != "off" and args.command != "verify":
         choose_model(args.model)
     try:
         if args.command == "check":
@@ -2306,8 +2272,6 @@ def main():
             return cmd_scan(db, args)
         if args.command == "verify":
             return cmd_verify(db, args)
-        if args.command == "build":
-            return cmd_build(db, args)
         return cmd_review(db, args, scan=args.command == "run")
     except KeyboardInterrupt:
         say("\nStopped. Progress is saved; run the same command to carry on.")

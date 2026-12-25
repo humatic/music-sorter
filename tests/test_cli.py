@@ -20,7 +20,7 @@ def test_help(monkeypatch, capsys):
 
 def test_library_is_required(monkeypatch, capsys):
     with pytest.raises(SystemExit) as e:
-        run(monkeypatch, "build")
+        run(monkeypatch, "review")
     assert e.value.code == 2
     assert "-l FOLDER" in capsys.readouterr().err
 
@@ -40,7 +40,7 @@ def online(monkeypatch):
     )
 
 
-def test_scan_review_build(monkeypatch, tmp_path, make_wav, online, press):
+def test_scan_and_review(monkeypatch, tmp_path, make_wav, online, press):
     """The whole flow, one step at a time."""
     song = make_wav(tmp_path / "in" / "Daft Punk - One More Time.wav")
     original = song.read_bytes()
@@ -53,13 +53,13 @@ def test_scan_review_build(monkeypatch, tmp_path, make_wav, online, press):
     run(monkeypatch, "review", "-l", lib, "--ai", "off", "--dry-run")
     assert [r[0] for r in cli.DB(lib).rows("approved")] == [song]
 
-    built = lib / "Various Artists" / "Daft Punk - One More Time.wav"
-    run(monkeypatch, "build", "-l", lib, "--dry-run")
-    assert not built.exists()
+    saved = lib / "Various Artists" / "Daft Punk - One More Time.wav"
+    assert str(saved) in (cli.store.HOME / "plan.txt").read_text()
+    assert not saved.exists()
 
-    monkeypatch.setattr("builtins.input", lambda prompt: "y")
-    run(monkeypatch, "build", "-l", lib, "--no-art")
-    assert cli.read_file(built)["album"] == "Discovery"
+    # what was accepted is saved by the next run without --dry-run
+    run(monkeypatch, "review", "-l", lib, "--ai", "off")
+    assert cli.read_file(saved)["album"] == "Discovery"
     assert song.read_bytes() == original
 
 

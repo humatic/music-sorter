@@ -36,7 +36,7 @@ Choose where your library goes. This is saved too, in the same file:
 music-sort check -l ~/Music
 ```
 
-Then scan, review and build it from a folder of unsorted files, which must be outside the library:
+Then fill it from a folder of unsorted files, which must be outside the library:
 
 ```bash
 music-sort run ~/Downloads/unsorted
@@ -63,7 +63,10 @@ music-sort verify ~/Downloads/unsorted
 This compares the audio of every song with its copy in the library, byte for byte, and checks the tags. It
 says VERIFIED only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
 
-See `music-sort --help` for the individual steps and options.
+`run` does two steps at once. To do them apart, use `music-sort scan` to identify files unattended, such as
+overnight, and `music-sort review` to go through them later.
+
+See `music-sort --help` for all options.
 
 ## AI
 

@@ -205,12 +205,12 @@ def test_failed_save_puts_the_old_copy_back(songs, run, library, press, tmp_path
     ((path, _, data, lib_path, _),) = db.rows("approved")
     data["meta"]["title"] = "Other"
     db.save(path, "approved", data)
-    monkeypatch.setattr("builtins.input", lambda prompt: "y")
 
     def broken(*args):
         raise OSError("disk full")
 
     monkeypatch.setattr(cli, "write_tags", broken)
-    assert run("build") == 1
+    press("q")
+    assert run("review") == 1
     assert library() == ["Various Artists/A - One.wav"]
     assert db.rows("approved")[0][3] == lib_path
