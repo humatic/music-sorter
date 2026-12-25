@@ -1241,8 +1241,8 @@ def album_key(m):
 def plan_layout(items, album_min, artist_min):
     """items: [(id, meta, ext)] -> {id: relative path without collisions resolved}
 
-    enough songs from the album   -> Artist/2004 - Album/03 - Title
-    enough songs by the artist    -> Artist/Title
+    enough songs from the album   -> Artist/2004 - Album/03 - Artist - Title
+    enough songs by the artist    -> Artist/Artist - Title
     anything else                 -> Various Artists/Artist - Title
     a real compilation you own    -> Various Artists/2001 - Album/03 - Artist - Title
     """
@@ -1263,18 +1263,16 @@ def plan_layout(items, album_min, artist_min):
     out = {}
     for i, m, ext in items:
         k, a = album_key(m), artist_key(m)
+        name = f"{m['artist']} - {m['title']}"
+        folder = Path(VA)
         if k in big:
-            num = f"{m['track']:02d} - " if m.get("track") else ""
-            if num and k in multi:
-                num = f"{m.get('disc') or 1}-{num}"
-            va = m.get("va")
-            name = f"{num}{m['artist']} - {m['title']}" if va else num + m["title"]
-            out[i] = Path(VA if va else safe(names[k[0]]), safe(folders[k]), safe(name, 120) + ext)
+            if m.get("track"):
+                disc = f"{m.get('disc') or 1}-" if k in multi else ""
+                name = f"{disc}{m['track']:02d} - {name}"
+            folder = Path(VA if m.get("va") else safe(names[k[0]]), safe(folders[k]))
         elif artists[a] >= artist_min or a in with_album:
-            title = m["title"]
-            out[i] = Path(safe(names[a]), safe(title, 120) + ext)
-        else:
-            out[i] = Path(VA, safe(f"{m['artist']} - {m['title']}", 120) + ext)
+            folder = Path(safe(names[a]))
+        out[i] = folder / (safe(name, 120) + ext)
     return out
 
 

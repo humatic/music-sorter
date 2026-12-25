@@ -34,12 +34,18 @@ def test_plan_layout():
     ]
     plan = cli.plan_layout(items, album_min=3, artist_min=3)
     assert plan == {
-        1: Path("Daft Punk/2001 - Discovery/01 - Song 1.mp3"),
-        2: Path("Daft Punk/2001 - Discovery/02 - Song 2.mp3"),
-        3: Path("Daft Punk/2001 - Discovery/03 - Song 3.mp3"),
-        "same artist": Path("Daft Punk/Loose.mp3"),
+        1: Path("Daft Punk/2001 - Discovery/01 - Daft Punk - Song 1.mp3"),
+        2: Path("Daft Punk/2001 - Discovery/02 - Daft Punk - Song 2.mp3"),
+        3: Path("Daft Punk/2001 - Discovery/03 - Daft Punk - Song 3.mp3"),
+        "same artist": Path("Daft Punk/Daft Punk - Loose.mp3"),
         "one-off": Path("Various Artists/Outkast - Hey Ya!.mp3"),
     }
+
+
+def test_plan_layout_numbers_discs_only_when_there_are_several():
+    items = [(n, {**meta(f"Song {n}", track=n), "disc": n}, ".mp3") for n in (1, 2, 3)]
+    plan = cli.plan_layout(items, album_min=3, artist_min=3)
+    assert plan[2] == Path("Daft Punk/2001 - Discovery/2-02 - Daft Punk - Song 2.mp3")
 
 
 def test_db_keeps_state(tmp_path, make_wav):
