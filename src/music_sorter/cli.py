@@ -2299,7 +2299,7 @@ def main():
     ap.add_argument("--keep-duplicates", action="store_true")
     ap.add_argument("--no-art", action="store_true", help="don't download cover art")
     ap.add_argument("--dry-run", action="store_true", help="review without saving; show the plan")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()  # paths may come after the options
     saved = store.load_config()
     given = {"key": args.key, "contact": args.contact, "model": args.model}
     if args.command == "check" and args.library:  # elsewhere, -l is for that run only
