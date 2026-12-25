@@ -14,6 +14,8 @@ from rich.table import Table
 from rich.text import Text
 
 SLOW = 15  # seconds on one step before it is highlighted
+BACKOFF = (1, 2, 5, 10, 30)  # seconds before each new try; the last one repeats
+GIVE_UP = 600  # seconds without any answer from a service before everything stops
 
 console = Console(highlight=False)
 notices = {}  # service -> something the user should know about it
@@ -44,8 +46,17 @@ def doing(service, detail="", waiting=False):
         job.now = ("", "", time.monotonic())
 
 
+def in_background():
+    """Whether this is one of the workers, so that nobody is waiting for it."""
+    return getattr(_here, "job", None) is not None
+
+
 class Gate:
-    """Spaces out calls to one service. What the user is waiting for goes before the workers."""
+    """Spaces out calls to one service. What the user is waiting for goes before the workers.
+
+    When the service has a problem, all the workers wait together, and then only one of them
+    tries it, until it works again.
+    """
 
     def __init__(self):
         self.cond = threading.Condition()
@@ -53,11 +64,13 @@ class Gate:
         self.taken = False
         self.urgent = 0
         self.why = ""
+        self.failures = 0  # in a row
+        self.down_since = self.failed_at = self.worked_at = 0.0
 
     @contextlib.contextmanager
     def turn(self, service, gap=0.0, alone=False):
         """Wait until `gap` seconds after the last call, and for the last call to end if `alone`."""
-        urgent = getattr(_here, "job", None) is None
+        urgent = not in_background()
         with self.cond:
             self.urgent += urgent
             try:
@@ -70,6 +83,7 @@ class Gate:
             finally:
                 self.urgent -= urgent
             self.free_at = time.monotonic() + gap
+            alone = alone or self.failures > 0
             self.taken = alone
             self.why = ""
         try:
@@ -85,6 +99,41 @@ class Gate:
         with self.cond:
             self.free_at = max(self.free_at, time.monotonic() + seconds)
             self.why = why
+
+    def worked(self, service):
+        with self.cond:
+            self.failures = 0
+            self.worked_at = time.monotonic()
+            notices.pop(f"{service} is down", None)
+
+    def failed(self, service, began, problem, asked=0):
+        """Wait longer after every failure in a row. Raises Fatal when it has been too long."""
+        with self.cond:
+            now = time.monotonic()
+            if self.failures and began < self.failed_at:
+                return  # it was sent before we knew, so it says nothing new
+            if not self.failures:
+                self.down_since = now
+            down = now - self.down_since
+            if down >= GIVE_UP:
+                raise Fatal(
+                    f"{service} has not worked for {round(down / 60)} minutes. "
+                    f"The last problem: {problem}"
+                )
+            pause = max(BACKOFF[min(self.failures, len(BACKOFF) - 1)], asked)
+            pause = min(pause, GIVE_UP - down)
+            self.failures += 1
+            self.failed_at = now
+            self.hold(pause, "waiting to try again")
+            so_far = f", {down / 60:.0f} min so far" if down >= 60 else ""
+            notices[f"{service} is down"] = (
+                f"{service} has a problem{so_far}. Next try in {pause:.0f}s"
+            )
+
+    def reset(self):
+        """Forget past problems, to start afresh."""
+        with self.cond:
+            self.failures, self.free_at = 0, 0.0
 
 
 class Job:

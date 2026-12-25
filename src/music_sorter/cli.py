@@ -22,6 +22,7 @@ import collections
 import concurrent.futures
 import difflib
 import importlib.metadata
+import itertools
 import json
 import os
 import re
@@ -50,7 +51,18 @@ from rich.text import Text
 
 from music_sorter import store
 from music_sorter.audio import audio_hash
-from music_sorter.jobs import Fatal, Gate, Jobs, NetError, Saver, console, doing, notices
+from music_sorter.jobs import (
+    BACKOFF,
+    Fatal,
+    Gate,
+    Jobs,
+    NetError,
+    Saver,
+    console,
+    doing,
+    in_background,
+    notices,
+)
 from music_sorter.screen import Screen
 from music_sorter.store import DB, Cache, content_hash
 
@@ -94,34 +106,52 @@ _ui = {"cache": None}
 CONTACT = "no contact given"
 
 
-def http(url, data=None, timeout=20, gap=0.0, tries=4, alone=False):
-    """GET/POST with per-host rate limiting and retries. Returns bytes."""
+def http(url, data=None, timeout=20, gap=0.0, tries=None, alone=False):
+    """GET/POST with per-host rate limiting and retries. Returns bytes.
+
+    The workers sit out an outage (see Gate). When the user is waiting, or `tries` is given,
+    it gives up sooner.
+    """
     host = urllib.parse.urlsplit(url).netloc
     service = SERVICES.get(host, "AI")
     gate = _gates.setdefault(host, Gate())
     req = urllib.request.Request(url, data=data, headers={"User-Agent": AGENT.format(CONTACT)})
     if data and data[:1] == b"{":
         req.add_header("Content-Type", "application/json")
-    for n in range(tries):
-        try:
-            with gate.turn(service, gap, alone), doing(service):
+    patient = tries is None and in_background()
+    failed_at, only_this = None, 0
+    for n in itertools.count(1):
+        with gate.turn(service, gap, alone), doing(service):
+            began, asked = time.monotonic(), 0
+            try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
-                    return r.read()
-        except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 502, 503, 504) and n < tries - 1:
-                asked = e.headers.get("Retry-After") or ""
-                pause = min(int(asked), 30) if asked.isdigit() else 2 * (n + 1)
-                gate.hold(pause, f"busy (HTTP {e.code}), pausing")
+                    body = r.read()
+                gate.worked(service)
+                return body
+            except urllib.error.HTTPError as e:
+                problem = f"{host} answered HTTP {e.code}"
+                if e.code not in (429, 500, 502, 503, 504):
+                    gate.worked(service)  # it's up; it just doesn't want this
+                    body = e.read()
+                    if host == "api.acoustid.org" and body[:1] == b"{":
+                        return body  # carries a useful error message
+                    raise NetError(problem)
+                after = e.headers.get("Retry-After") or ""
+                asked = min(int(after), 300) if after.isdigit() else 0
+            except (urllib.error.URLError, HTTPException, OSError) as e:
+                problem = f"cannot reach {host}: {getattr(e, 'reason', e)}"
+            if not patient:
+                if n >= (tries or 4):
+                    raise NetError(problem)
+                pause = max(BACKOFF[min(n, len(BACKOFF)) - 1], min(asked, 30))
+                gate.hold(pause, "waiting to try again")
                 continue
-            body = e.read()
-            if host == "api.acoustid.org" and body[:1] == b"{":
-                return body  # carries a useful error message
-            raise NetError(f"{host} answered HTTP {e.code}")
-        except (urllib.error.URLError, HTTPException, OSError) as e:
-            if n < tries - 1:
-                gate.hold(2 * (n + 1), "no answer, trying again")
-                continue
-            raise NetError(f"cannot reach {host}: {getattr(e, 'reason', e)}")
+            # If other requests get through, then the problem is with this one
+            only_this += failed_at is not None and gate.worked_at > failed_at
+            if only_this >= 4:
+                raise NetError(problem)
+            failed_at = time.monotonic()
+            gate.failed(service, began, problem, asked)
 
 
 def mb(path, **params):
@@ -950,6 +980,8 @@ class Session:
     def try_again(self):
         """Have another go at everything that failed."""
         self.unsaved.clear()
+        for gate in list(_gates.values()):
+            gate.reset()
         queued = {item[0] for _, _, item, _ in list(self.jobs.todo.queue)}
         for path, _, d, _, _ in self.db.rows("error"):
             if path.exists() and path not in queued:
