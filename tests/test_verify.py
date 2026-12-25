@@ -46,6 +46,21 @@ def test_audio_hash_ignores_tags_but_not_damage(tmp_path, kind):
     assert cli.verify_file(song, known)
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg to make the files")
+@pytest.mark.parametrize("kind", FORMATS)
+def test_tag_meta(tmp_path, kind):
+    """What we write can be read back, in every format."""
+    song = tmp_path / f"a.{kind}"
+    source = ["-f", "lavfi", "-i", "sine=duration=1"]
+    subprocess.run(["ffmpeg", "-loglevel", "error", *source, *FORMATS[kind], song], check=True)
+    meta = {**META, "genre": "Pop", "disc": 1, "discs": 2}
+    cli.write_tags(song, meta, None)
+    assert cli.tag_meta(song) == meta
+    various = {"albumartist": "Various Artists", "albumartist_main": "Various Artists", "va": True}
+    cli.write_tags(song, {**meta, **various}, None)
+    assert cli.tag_meta(song) == {**meta, **various}
+
+
 def test_no_audio_is_never_equal(tmp_path):
     empty = tmp_path / "a.mp3"
     empty.write_bytes(b"")

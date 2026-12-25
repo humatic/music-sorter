@@ -214,3 +214,31 @@ def test_failed_save_puts_the_old_copy_back(songs, run, library, press, tmp_path
     assert run("review") == 1
     assert library() == ["Various Artists/A - One.wav"]
     assert db.rows("approved")[0][3] == lib_path
+
+
+def test_keep_leaves_every_tag_alone(songs, run, library, press, tmp_path, monkeypatch):
+    """The name and the folder come from the tags, and the copy is identical."""
+    monkeypatch.setattr(cli, "by_text", lambda *a: [])
+    paths = songs("x - 1", "x - 2", "x - 3")
+    for n, path in enumerate(paths, 1):
+        meta = cli.manual_meta(f"Artist {n}", f"Song {n}", "Hits", "1999")
+        various = {"albumartist": "Various Artists", "albumartist_main": "Various Artists"}
+        cli.write_tags(path, {**meta, **various, "va": True, "track": n, "isrc": "X"}, None)
+    press("k", "k", "k", "enter")
+    assert run() == 0
+    folder = "Various Artists/1999 - Hits"
+    assert library() == [f"{folder}/0{n} - Artist {n} - Song {n}.wav" for n in (1, 2, 3)]
+    for path, name in zip(paths, library()):
+        assert (tmp_path / "lib" / name).read_bytes() == path.read_bytes()
+    assert run("verify", tmp_path / "in") == 0
+
+
+def test_edit_keeps_the_track_number(songs, run, library, press, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "by_text", lambda *a: [])
+    (path,) = songs("x - 1")
+    cli.write_tags(path, {**cli.manual_meta("A", "One", "Hits", "1999"), "track": 4}, None)
+    press("e", "enter", "backspace", "backspace", "backspace", "=Two", "enter", "enter", "enter")
+    press("enter")
+    run()
+    saved = cli.tag_meta(tmp_path / "lib" / library()[0])
+    assert (saved["title"], saved["track"], saved["date"]) == ("Two", 4, "1999")

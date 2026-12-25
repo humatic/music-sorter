@@ -198,6 +198,12 @@ def read_file(path):
         "album": ("album", "TALB", "WM/AlbumTitle", "Album"),
         "genre": ("genre", "TCON", "WM/Genre", "Genre"),
     }
+    return {**out, **first_tags(f, keys)}
+
+
+def first_tags(f, keys):
+    """{name: the first value found under any of its keys}, without those that aren't there."""
+    out = {}
     for name, options in keys.items():
         for k in options:
             try:
@@ -682,6 +688,46 @@ def manual_meta(artist, title, album="", year="", genre=""):
     return m
 
 
+def tag_meta(path):
+    """What a file's own tags say, in the same form as a match."""
+
+    def numbers(text):  # "3/12" or "3"
+        found = re.match(r"\s*(\d+)(?:\s*/\s*(\d+))?", text or "")
+        return [int(n) if n and int(n) else None for n in found.groups()] if found else [None] * 2
+
+    basic = read_file(path)
+    f = mutagen.File(path, easy=True)
+    keys = {
+        "albumartist": ("albumartist", "album artist", "TPE2", "WM/AlbumArtist"),
+        "date": ("date", "year", "TDRC", "WM/Year"),
+        "track": ("tracknumber", "track", "TRCK", "WM/TrackNumber"),
+        "tracks": ("tracktotal", "totaltracks"),
+        "disc": ("discnumber", "disc", "TPOS", "WM/PartOfSet"),
+        "discs": ("disctotal", "totaldiscs"),
+        "compilation": ("compilation", "TCMP", "WM/IsCompilation"),
+    }
+    more = first_tags(f, keys)
+    if isinstance(f, mp4.MP4):  # the simple view of these tags leaves it out
+        more["compilation"] = "1" if (mutagen.File(path).tags or {}).get("cpil") else ""
+    artist, title, album, genre = (good(basic[k]) for k in ("artist", "title", "album", "genre"))
+    year = re.search(r"\d{4}", more.get("date", ""))
+    m = manual_meta(artist, title, album, year.group() if year else "", genre)
+    if album:
+        compilation = more.get("compilation", "").lower() in ("1", "true", "yes")
+        by = more.get("albumartist", "")
+        various = norm(by) in (norm(VA), "various", "va")
+        by = by if various else good(by) or (VA if compilation else artist)
+        m.update(albumartist=by, albumartist_main=by)
+        if various or by == VA:
+            m["va"] = True
+        else:
+            m["main"] = by
+        for one, all_of in (("track", "tracks"), ("disc", "discs")):
+            n, total = numbers(more.get(one))
+            m[one], m[all_of] = n, total or numbers(more.get(all_of))[0]
+    return m
+
+
 # ---------------------------------------------------------------- step 1: scan
 WORKERS = 4  # files in progress at once; they mostly wait for different services
 
@@ -1071,7 +1117,7 @@ HELP = [
             ),
             ("1-5", "Accept the match with that number."),
             ("n", "Accept the highlighted match, but without an album."),
-            ("k", "Keep the artist and title the file already has."),
+            ("k", "Keep the tags the file already has, and name and file it by them."),
             ("x", "Skip: leave this file out of the library."),
         ],
     ),
@@ -1347,8 +1393,13 @@ def review_one(session, screen, path, d):
                 c, d["meta"] = screen.wait("Getting it from MusicBrainz...", look_up)
                 d["cands"], at = [c] + [x for x in cands if x["id"] != c["id"]], 0
             elif a in ("e", "k"):
-                g = {k: good(t[k]) for k in ("artist", "title", "album", "genre")}
-                g["year"] = ""
+                try:
+                    own = tag_meta(path)
+                except (OSError, ValueError, mutagen.MutagenError) as e:
+                    screen.say(f"Can't read its tags: {e}", "yellow")
+                    continue
+                g = {k: own.get(k) or "" for k in ("artist", "title", "album", "genre")}
+                g["year"] = own["originaldate"]
                 if a == "e":
                     hint = (d["hints"] or [{}])[0]
                     for k in ("artist", "title", "album", "year"):
@@ -1361,7 +1412,16 @@ def review_one(session, screen, path, d):
                     why = "Artist and title are both needed"
                     screen.say(why if a == "e" else f"{why}, so use e instead", "yellow")
                     continue
-                d["meta"] = manual_meta(g["artist"], g["title"], g["album"], g["year"], g["genre"])
+                if a == "k":
+                    d["meta"] = {**own, "keep": True}
+                    return accept()
+                m = manual_meta(g["artist"], g["title"], g["album"], g["year"], g["genre"])
+                if g["album"] and g["album"] == own.get("album"):
+                    same = ["track", "tracks", "disc", "discs"]
+                    if g["artist"] == own["artist"] or own.get("va"):
+                        same += ["albumartist", "albumartist_main", "va"]
+                    m.update({k: own[k] for k in same if k in own})
+                d["meta"] = m
                 return accept()
         except NetError as e:
             screen.say(f"Network problem: {e}", "yellow")
@@ -1877,7 +1937,8 @@ def write_copy(args, path, d, meta, part):
     """Copy a file and tag the copy. The original is only read."""
     try:
         shutil.copyfile(path, part)
-        write_tags(part, meta, None if args.no_art else cover(meta))
+        if not meta.get("keep"):
+            write_tags(part, meta, None if args.no_art else cover(meta))
         now = mutagen.File(part)
         if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
             raise ValueError("the copy failed its check")
@@ -2017,6 +2078,8 @@ def check_copy(path, lib_path, meta):
         return unicodedata.normalize("NFC", str(text or "")).strip()
 
     tags = read_file(copy)
+    if meta.get("keep"):  # they were left as they are, even "Unknown Album"
+        tags = {k: good(tags[k]) for k in ("title", "artist", "album")}
     wrong = [k for k in ("title", "artist", "album") if plain(tags[k]) != plain(meta.get(k))]
     if wrong:
         return f"its copy has another {' and '.join(wrong)} than you accepted: {copy}"

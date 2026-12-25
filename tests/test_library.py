@@ -70,3 +70,11 @@ def test_write_tags_vorbis(tmp_path):
     assert f["title"] == ["One More Time"]
     assert f["tracknumber"] == ["1"]
     assert len(f.pictures) == 1
+
+
+@pytest.mark.parametrize("by, main, va", [("Various Artists", "A", True), ("B", "B", None)])
+def test_tag_meta_goes_by_the_album_artist(tmp_path, make_wav, by, main, va):
+    song = make_wav(tmp_path / "a.wav")
+    cli.write_tags(song, {**cli.manual_meta("A", "One", "Hits"), "albumartist": by}, None)
+    meta = cli.tag_meta(song)  # there is no compilation flag here
+    assert (meta["albumartist"], meta["main"], meta.get("va")) == (by, main, va)
