@@ -1203,8 +1203,8 @@ def match_table(d, offset, chosen):
     table.add_column("Match", ratio=1, no_wrap=True, overflow="ellipsis")
     table.add_column("Length", justify="right", width=6)
     table.add_column("Sound", justify="right", width=5)
-    table.add_column("AI", width=8)
-    opinions = {"yes": Text("agrees", "green"), "no": Text("objects", "red")}
+    table.add_column("AI", width=9)
+    opinions = {"yes": Text("agrees", "green"), "no": Text("disagrees", "red")}
     for n, c in enumerate(shown):
         match = Text(f"{c['artist']} - {c['title']}")
         match.append(f" ({c['note']})" if c["note"] else "", style="dim")
