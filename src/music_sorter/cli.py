@@ -34,16 +34,16 @@ from pathlib import Path
 
 import mutagen
 from mutagen import apev2, asf, flac, id3, mp4
-from prompt_toolkit import PromptSession
 from rich import box
+from rich.console import Group
 from rich.live import Live
-from rich.panel import Panel
-from rich.progress import track
-from rich.table import Table
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
+from rich.table import Column, Table
 from rich.text import Text
 
 from music_sorter import store
 from music_sorter.jobs import Fatal, Gate, Jobs, NetError, console, doing, notices
+from music_sorter.screen import Screen
 from music_sorter.store import DB, Cache, content_hash
 
 # ---------------------------------------------------------------- settings
@@ -82,7 +82,7 @@ SERVICES = {
     "coverartarchive.org": "Cover Art Archive",
 }
 _gates = {}
-_ui = {"jobs": None, "prompt": None, "cache": None}
+_ui = {"cache": None}
 CONTACT = "no contact given"
 
 
@@ -769,16 +769,21 @@ def start_jobs(db, args):
                 )
             return (path, False) if retry else None, "problem"
 
-    jobs = _ui["jobs"] = Jobs(work, WORKERS)
+    jobs = Jobs(work, WORKERS)
+
+    def warn(service, text):
+        notices[service] = text  # stays visible while working
+        say(f"! {text}", "yellow")
+
     if not args.key:
-        say("! No AcoustID key: matching by name only. See 'music-sort check'.", "yellow")
+        warn("AcoustID", "No AcoustID key: matching by name only. See 'music-sort check'")
     if args.ai == "off":
         say("AI is off, so matches are not double-checked.", "dim")
     elif _ai["name"]:
         say(f"AI: {_ai['name']}", "dim")
     else:
         wanted = f"the model {args.model} isn't installed" if _ai["all"] and args.model else ""
-        say(f"! No AI: {wanted or 'Ollama is not running or has no model'}.", "yellow")
+        warn("AI", f"No AI: {wanted or 'Ollama is not running or has no model'}")
     for path, _, d, _, _ in db.rows("queued"):  # sent back, but not finished last time
         if path.exists():
             jobs.add((path, Path(d["root"]), path.stat(), d), path.name, first=True)
@@ -820,14 +825,6 @@ def add_files(db, args, jobs):
     return {f for f, _, _ in fresh}
 
 
-def watch(jobs, until):
-    """Show what the workers are doing until there is something to do."""
-    if jobs.busy and not until():
-        with Live(get_renderable=jobs.panel, console=console, transient=True):
-            while jobs.busy and not until():
-                time.sleep(0.1)
-
-
 def report(jobs):
     if jobs.done:
         found = ", ".join(f"{n} {k}" for k, n in jobs.tally.items())
@@ -840,7 +837,9 @@ def report(jobs):
 def cmd_scan(db, args):
     jobs = start_jobs(db, args)
     add_files(db, args, jobs)
-    watch(jobs, lambda: False)
+    with Live(get_renderable=lambda: jobs.panel()[0], console=console, transient=True):
+        while jobs.busy:
+            time.sleep(0.1)
     report(jobs)
 
 
@@ -849,14 +848,8 @@ BULK = 5  # strong matches waiting before they are offered as one list
 
 
 def ask(prompt):
-    """Ask the user, keeping an eye on the workers at the bottom of the screen."""
     try:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            return input(prompt).strip()
-        _ui["prompt"] = _ui["prompt"] or PromptSession()
-        jobs = _ui["jobs"]
-        bar = jobs.line if jobs and jobs.busy else None
-        return _ui["prompt"].prompt(prompt, bottom_toolbar=bar, refresh_interval=0.5).strip()
+        return input(prompt).strip()
     except EOFError:
         raise KeyboardInterrupt
 
@@ -872,57 +865,114 @@ def describe(m):
     return s + (f", track {m['track']}" if m.get("track") else "")
 
 
-def bulk_review(db, jobs, paths):
+WAIT_KEYS = [("b", "back to the last one"), ("?", "help"), ("q", "save and quit")]
+BULK_KEYS = [
+    ("Enter", "approve all but the marked ones"),
+    ("\u2191\u2193", "move"),
+    ("Space", "mark to check on its own"),
+    ("s", "check all on their own"),
+    ("?", "help"),
+    ("q", "save and quit"),
+]
+MATCH_KEYS = [
+    ("Enter", "accept"),
+    ("1-5", "pick"),
+    ("\u2191\u2193", "choose"),
+    ("r", "try again"),
+    ("s", "search"),
+    ("m", "more"),
+    ("e", "edit"),
+    ("k", "keep tags"),
+    ("n", "no album"),
+    ("x", "skip"),
+    ("p", "play"),
+    ("b", "back"),
+    ("?", "help"),
+    ("q", "quit"),
+]
+HELP = [
+    (
+        "Accept",
+        [
+            ("Enter", "Accept the highlighted match. Up and Down highlight another one."),
+            ("1-5", "Accept the match with that number."),
+            ("n", "Accept the highlighted match, but without an album."),
+            ("k", "Keep the artist and title the file already has."),
+            ("x", "Skip: leave this file out of the library."),
+        ],
+    ),
+    (
+        "None of these are right",
+        [
+            (
+                "r",
+                "Try again. The file goes back to be identified more thoroughly, with a hint from "
+                "you if you like, and comes up again when it's done. Carry on in the meantime.",
+            ),
+            ("s", "Search MusicBrainz for an artist and title that you type."),
+            ("m", "Find more matches with the names we have."),
+            ("u", "Paste the link of a recording on MusicBrainz."),
+            ("e", "Type the artist, title, album and year yourself."),
+        ],
+    ),
+    (
+        "Other",
+        [
+            ("p", "Play the file."),
+            ("b", "Go back to the previous file."),
+            ("q", "Quit. Everything is saved; run the same command to carry on."),
+        ],
+    ),
+]
+
+
+def bulk_review(db, jobs, screen, paths):
     """Offer a list of strong matches at once. Returns those to check one at a time."""
     page = [(p, db.load(p)) for p in paths]
-    table = Table(title="Strong matches: everything agrees", title_justify="left", box=box.SIMPLE)
-    for name in ("", "File", "Match", "Album"):
-        table.add_column(name, justify="left" if name else "right", overflow="fold")
-    for n, (p, d) in enumerate(page, 1):
-        m = d["meta"]
-        table.add_row(
-            Text(str(n), style="cyan"),
-            Text(p.name, style="dim"),
-            Text(f"{m['artist']} - {m['title']}"),
-            Text(describe(m), style="dim"),
-        )
-    console.print(table)
+    marked, at = set(), 0
+    screen.forget()
     while True:
-        a = ask(
-            "Enter approve all, numbers (e.g. 2 5) to check those and approve the rest, "
-            "s check all one by one, q quit: "
-        ).lower()
-        if a == "q":
+        table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+        table.add_column("", width=1)
+        for name, ratio in (("File", 4), ("Match", 4), ("Album", 3)):
+            table.add_column(name, ratio=ratio, no_wrap=True, overflow="ellipsis")
+        for n, (p, d) in enumerate(page):
+            m = d["meta"]
+            table.add_row(
+                Text("?" if p in marked else "", style="yellow"),
+                Text(p.name, style="dim"),
+                Text(f"{m['artist']} - {m['title']}"),
+                Text(describe(m), style="dim"),
+                style="reverse" if n == at else "",
+            )
+        screen.show(f"Your turn: {len(page)} strong matches, everything agrees", table, BULK_KEYS)
+        key = screen.key()
+        if key == "q":
             raise KeyboardInterrupt
-        if a == "s":
+        elif key == "?":
+            screen.help(HELP)
+        elif key == "s":
             return set(paths)
-        if re.fullmatch(r"[\d\s,]*", a):
+        elif key in ("up", "down"):
+            at = max(0, min(len(page) - 1, at + (1 if key == "down" else -1)))
+        elif key == " ":
+            marked ^= {page[at][0]}
+            at = min(len(page) - 1, at + 1)
+        elif key == "enter":
             break
-        say("Please answer with numbers, s, q or Enter.", "yellow")
-    out = {int(x) for x in re.findall(r"\d+", a)}
-    check = {p for n, p in enumerate(paths, 1) if n in out}
     for p, d in page:
-        if p not in check:
+        if p not in marked:
             db.save(p, "approved", d)
     with jobs.lock:
-        left = [entry for entry in jobs.ready if entry[0] not in paths or entry[0] in check]
+        left = [entry for entry in jobs.ready if entry[0] not in paths or entry[0] in marked]
         jobs.ready.clear()
         jobs.ready.extend(left)
-    say(f"{len(paths) - len(check)} approved.", "green")
-    return check
-
-
-HELP = """  Enter     accept match 1          1-9   accept that match
-  r         none of these: send it back to be identified again, while you carry on
-  m         more matches            s     search with your own artist / title
-  u         paste a MusicBrainz recording link
-  e         type the tags myself    k     keep the tags the file already has
-  n         accept match 1, without an album
-  p         play the file           x     skip (don't add to library)
-  b         back to previous        q     save and quit"""
+    screen.say(f"{len(page) - len(marked)} approved", "green")
+    return marked
 
 
 def play(path):
+    """Open the file in the default player. Returns what went wrong, if anything."""
     try:
         if sys.platform == "win32":
             os.startfile(path)  # noqa
@@ -933,138 +983,165 @@ def play(path):
                 stderr=subprocess.DEVNULL,
             )
     except OSError as e:
-        say(f"  couldn't open a player: {e}", "yellow")
+        return f"Couldn't open a player: {e}"
 
 
-def show_file(path, d):
+def file_facts_table(path, d):
     t = d["tags"]
-    facts = Table.grid(padding=(0, 2))
-    facts.add_row(Text("folder", style="dim"), Text(str(path.parent)))
+    facts = Table.grid(padding=(0, 2), expand=True)
+    facts.add_column(style="dim", width=8)
+    facts.add_column(ratio=1, overflow="ellipsis", no_wrap=True)
+    facts.add_row("file", Text(path.name, style="bold"))
+    folder, room = str(path.parent), console.width - 14
+    if len(folder) > room:
+        folder = "\u2026" + folder[1 - room :]  # the end says the most
+    facts.add_row("folder", Text(folder))
     now = f"{t['artist'] or '?'} - {t['title'] or '?'}  |  {t['album'] or 'no album'}"
-    facts.add_row(Text("tags now", style="dim"), Text(now))
-    facts.add_row(Text("length", style="dim"), Text(clock(d["length"])))
+    facts.add_row("tags now", Text(f"{now}  |  {clock(d['length'])}"))
     opinion = d.get("ai")
     if opinion:
         words = {"match": "found a match", "none": "none of these fit", "unclear": "can't tell"}
         verdict = words.get(opinion["verdict"], "check failed")
         style = {"match": "green", "none": "red"}.get(opinion["verdict"], "yellow")
-        text = Text(verdict, style=style).append(f": {opinion['reason']}", style="dim")
-        facts.add_row(Text("AI", style="dim"), text)
+        facts.add_row("AI", Text(verdict, style=style).append(f": {opinion['reason']}", "dim"))
     if d.get("problem"):
-        text = Text(f"trying again failed: {d['problem']}", style="yellow")
-        facts.add_row(Text("problem", style="dim"), text)
-    style = "green" if is_strong(d) else "yellow"
-    title = Text(path.name, style="bold")
-    console.print(Panel(facts, title=title, title_align="left", border_style=style))
+        facts.add_row("problem", Text(f"trying again failed: {d['problem']}", style="yellow"))
+    return facts
 
 
-def show_matches(d, offset):
+def match_table(d, offset, chosen):
     shown = d["cands"][offset : offset + SHORTLIST]
     if not shown:
-        say("  No matches. Try r (again), s (search), e (type tags) or k (keep tags).", "yellow")
-        return shown
-    table = Table(box=box.SIMPLE, pad_edge=False)
-    for name in ("", "Score", "Match", "Length", "Evidence"):
-        table.add_column(name, justify="right" if name in ("", "Score") else "left")
-    for n, c in enumerate(shown, 1):
-        match = Text(f"{c['artist']} - {c['title']}", style="bold" if n == 1 else "")
+        return Text(
+            "No matches. Try again (r), search (s), edit (e) or keep the tags (k).", "yellow"
+        )
+    table = Table(box=None, expand=True, padding=(0, 1), header_style="dim")
+    table.add_column("", width=1, style="cyan")
+    table.add_column("Score", justify="right", width=5)
+    table.add_column("Match", ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column("Length", justify="right", width=6)
+    table.add_column("Sound", justify="right", width=5)
+    table.add_column("AI", width=8)
+    opinions = {"yes": Text("agrees", "green"), "no": Text("objects", "red")}
+    for n, c in enumerate(shown):
+        match = Text(f"{c['artist']} - {c['title']}")
         match.append(f" ({c['note']})" if c["note"] else "", style="dim")
-        if offset == 0 and n == 1 and d.get("meta"):
-            match.append(f"\n{describe(d['meta'])}", style="dim not bold")
-        why = Text(f"sound {c['fp']:.0%}" if c["fp"] is not None else "name only")
-        if c.get("ai"):
-            yes = c["ai"] == "yes"
-            why.append(", AI agrees" if yes else ", AI disagrees", style="green" if yes else "red")
-        if c.get("rejected"):
-            why.append(", rejected before", style="dim")
+        if offset + n == 0 and d.get("meta"):
+            match.append(f"\n{describe(d['meta'])}", style="dim")
+        ai = Text("rejected", "dim") if c.get("rejected") else opinions.get(c.get("ai"), "")
         color = "green" if c["conf"] >= 0.85 else "yellow" if c["conf"] >= 0.6 else "red"
-        score_text = Text(f"{c['conf']:.0%}", style=color)
-        table.add_row(Text(str(n), style="cyan"), score_text, match, clock(c["length"]), why)
-    console.print(table)
-    return shown
+        table.add_row(
+            str(n + 1),
+            Text(f"{c['conf']:.0%}", style=color),
+            match,
+            clock(c["length"]),
+            f"{c['fp']:.0%}" if c["fp"] is not None else "-",
+            ai,
+            style="reverse" if offset + n == chosen else "",
+        )
+    return table
 
 
-def review_one(db, args, jobs, path, d):
+def review_one(db, jobs, screen, path, d):
     """Returns 'next', 'back' or 'again' (identify it once more)."""
-    offset, stem, t = 0, path.stem, d["tags"]
+    at, stem, t = 0, path.stem, d["tags"]
 
     def details(c):
         return enrich(c, album_hint(d), db.releases_in_use(), t["genre"])
 
-    say()
-    show_file(path, d)
+    def title():
+        more = f", {len(jobs.ready)} more waiting" if jobs.ready else ""
+        return f"Your turn{more}"
+
+    screen.forget()
     while True:
         cands = d["cands"]
-        shown = show_matches(d, offset)
-        a = ask("Enter/1-9 accept, r try again, s search, e edit, k keep, x skip, ? help: ").lower()
+        offset = at // SHORTLIST * SHORTLIST
+        body = Group(file_facts_table(path, d), "", match_table(d, offset, at))
+        screen.show(title, body, MATCH_KEYS)
+        a = screen.key().lower()
+        screen.say()
         try:
             if a == "q":
                 raise KeyboardInterrupt
             elif a == "b":
                 return "back"
+            elif a == "?":
+                screen.help(HELP)
+            elif a in ("up", "down"):
+                at = max(0, min(len(cands) - 1, at + (1 if a == "down" else -1)))
             elif a == "p":
-                play(path)
+                screen.say(play(path) or "Playing", "cyan")
             elif a == "x":
                 db.save(path, "skipped", d)
+                screen.say(f"Skipped {path.name}", "yellow")
                 return "next"
             elif a == "r":
                 if not path.exists():
-                    say("  The file is no longer there.", "yellow")
+                    screen.say("The file is no longer there", "yellow")
                     continue
-                d["note"] = ask("  Anything that would help? (e.g. 'Brazilian, 1970s', or blank): ")
+                note = screen.text("Anything that would help? (e.g. Brazilian, 1970s; or blank)")
+                if note is None:
+                    continue
                 seen = [c["id"] for c in cands[: offset + SHORTLIST]]
+                d["note"] = note
                 d["rejected"] = list(dict.fromkeys(d.get("rejected", []) + seen))
                 d.pop("problem", None)
                 db.save(path, "queued", d)
+                screen.say("Sent back. It will come up again when it's done", "green")
                 return "again"
-            elif a in ("", "n") or (a.isdigit() and 1 <= int(a) <= len(shown)):
-                if not shown:
+            elif a in ("enter", "n") or (a.isdigit() and 1 <= int(a) <= SHORTLIST):
+                i = offset + int(a) - 1 if a.isdigit() else at
+                if i >= len(cands):
                     continue
-                i = offset + (int(a) - 1 if a.isdigit() else 0)
                 if i or not d.get("meta"):
-                    with console.status("Getting the album from MusicBrainz..."):
-                        d["meta"] = details(cands[i])
+                    d["meta"] = screen.wait(
+                        "Getting the album from MusicBrainz...", lambda: details(cands[i])
+                    )
                     d["cands"] = [cands[i]] + cands[:i] + cands[i + 1 :]
                 if a == "n":
                     d["meta"] = drop_album(d["meta"])
                 m = d["meta"]
-                say(f"  Saved: {m['artist']} - {m['title']}  |  {describe(m)}", "green")
+                screen.say(f"Saved {m['artist']} - {m['title']}  |  {describe(m)}", "green")
                 db.save(path, "approved", d)
                 return "next"
             elif a == "m":
-                if offset + SHORTLIST < len(cands):
-                    offset += SHORTLIST
-                    continue
-                before = {c["id"] for c in cands}
-                with console.status("Searching MusicBrainz more widely..."):
-                    more = [c for h in d["hints"][:3] for c in by_text(h["artist"], h["title"], 50)]
-                new = [
-                    c for c in rank(more, d["hints"], d["length"], stem) if c["id"] not in before
-                ]
-                say(f"  Searched wider: {len(new)} new.")
+                more = screen.wait(
+                    "Searching MusicBrainz more widely...",
+                    lambda: [
+                        c for h in d["hints"][:3] for c in by_text(h["artist"], h["title"], 50)
+                    ],
+                )
+                known = {c["id"] for c in cands}
+                new = [c for c in rank(more, d["hints"], d["length"], stem) if c["id"] not in known]
+                screen.say(f"{len(new)} more found" if new else "Nothing more found", "cyan")
                 if new:
-                    d["cands"], offset = cands + new, len(cands)
-                else:
-                    offset = 0
+                    d["cands"], at = cands + new, len(cands)
             elif a == "s":
-                artist, title = ask("  Artist (blank if unknown): "), ask("  Title: ")
-                if not title:
+                artist = screen.text("Artist (blank if unknown)")
+                name = artist is not None and screen.text("Title")
+                if not name:
                     continue
-                hints = [{"artist": artist, "title": title, "album": "", "src": "you"}]
-                with console.status("Searching MusicBrainz..."):
-                    found = by_text(artist, title, 25)
+                hints = [{"artist": artist, "title": name, "album": "", "src": "you"}]
+
+                def search():
                     sound = [c for c in cands if c["fp"] is not None]
-                    d["hints"] = hints + d["hints"]
-                    d["cands"] = rank(sound + found, hints, d["length"], stem)
-                    d["meta"], d["ai"], offset = None, None, 0
-                    if d["cands"]:
-                        d["meta"] = details(d["cands"][0])
+                    found = rank(sound + by_text(artist, name, 25), hints, d["length"], stem)
+                    return found, details(found[0]) if found else None
+
+                found, meta = screen.wait("Searching MusicBrainz...", search)
+                d.update(cands=found, meta=meta, ai=None, hints=hints + d["hints"])
+                at = 0
             elif a == "u":
-                hit = re.search(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", ask("  Link: "))
-                if not hit:
-                    say("  That doesn't contain a MusicBrainz ID.", "yellow")
+                link = screen.text("Link to the recording on MusicBrainz")
+                if link is None:
                     continue
-                with console.status("Getting it from MusicBrainz..."):
+                hit = re.search(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", link)
+                if not hit:
+                    screen.say("That doesn't contain a MusicBrainz ID", "yellow")
+                    continue
+
+                def look_up():
                     r = mb("recording/" + hit[0], inc="artist-credits")
                     c = {
                         "id": r["id"],
@@ -1076,66 +1153,79 @@ def review_one(db, args, jobs, path, d):
                         "note": r.get("disambiguation") or "",
                         "acoustid": "",
                     }
-                    meta = details(c)
-                d["cands"] = [score(c, d["hints"], d["length"], stem)] + [
-                    x for x in cands if x["id"] != c["id"]
-                ]
-                d["meta"], offset = meta, 0
+                    return score(c, d["hints"], d["length"], stem), details(c)
+
+                c, d["meta"] = screen.wait("Getting it from MusicBrainz...", look_up)
+                d["cands"], at = [c] + [x for x in cands if x["id"] != c["id"]], 0
             elif a in ("e", "k"):
                 g = {k: good(t[k]) for k in ("artist", "title", "album", "genre")}
-                if a == "k" and not (g["artist"] and g["title"]):
-                    say("  The file has no usable artist and title, so use e instead.", "yellow")
-                    continue
-                year = ""
+                g["year"] = ""
                 if a == "e":
-                    h = (d["hints"] or [{}])[0]
-                    for k in ("artist", "title", "album"):
-                        cur = g[k] or h.get(k, "")
-                        v = ask(f"  {k.title()} [{cur}] (- for none): ")
-                        g[k] = "" if v == "-" else v or cur
-                    year = ask("  Year (optional): ")
-                    if not (g["artist"] and g["title"]):
-                        say("  Artist and title are both needed.", "yellow")
+                    hint = (d["hints"] or [{}])[0]
+                    for k in ("artist", "title", "album", "year"):
+                        g[k] = screen.text(k.title(), g[k] or hint.get(k, ""))
+                        if g[k] is None:
+                            break
+                    if None in g.values():
                         continue
-                d["meta"] = manual_meta(g["artist"], g["title"], g["album"], year, g["genre"])
+                if not (g["artist"] and g["title"]):
+                    why = "Artist and title are both needed"
+                    screen.say(why if a == "e" else f"{why}, so use e instead", "yellow")
+                    continue
+                d["meta"] = manual_meta(g["artist"], g["title"], g["album"], g["year"], g["genre"])
                 db.save(path, "approved", d)
+                screen.say(f"Saved {g['artist']} - {g['title']}", "green")
                 return "next"
-            else:
-                say(HELP)
         except NetError as e:
-            say(f"  Network problem: {e}", "yellow")
+            screen.say(f"Network problem: {e}", "yellow")
 
 
-def review(db, args, jobs):
+def review(db, jobs):
     """Put files in front of the user as soon as they are ready, until all are dealt with."""
     history, singles = [], set()
-    while True:
-        watch(jobs, lambda: jobs.ready)
+
+    def back():
+        entry = history.pop()
+        singles.add(entry[0])
         with jobs.lock:
-            strong = [p for p, s in jobs.ready if s and p not in singles][:20]
-            if len(strong) < BULK:
+            jobs.ready.appendleft(entry)
+
+    with Screen(jobs.panel) as screen:
+        while True:
+            while jobs.busy and not jobs.ready:
+                text = Text("\nNothing to review yet. Files show up here as they are identified.")
+                screen.show("Your turn", text, WAIT_KEYS)
+                key = screen.key(until=lambda: jobs.ready or not jobs.busy)
+                if key == "q":
+                    raise KeyboardInterrupt
+                elif key == "?":
+                    screen.help(HELP)
+                elif key == "b" and history:
+                    back()
+            screen.keys = BULK_KEYS
+            fits = max(BULK, min(20, screen.room() - 3))
+            with jobs.lock:
+                strong = [p for p, s in jobs.ready if s and p not in singles][:fits]
                 if not jobs.ready:
                     if jobs.busy:
                         continue
                     break
-                entry = jobs.ready.popleft()
-        if len(strong) >= BULK:
-            singles |= bulk_review(db, jobs, strong)
-            continue
-        path, d = entry[0], db.load(entry[0])
-        result = review_one(db, args, jobs, path, d)
-        if result == "next":
-            history.append(entry)
-        elif result == "again":
-            jobs.add((path, Path(d["root"]), path.stat(), d), path.name, first=True)
-            say("  Sent back. It will come up again when it's done.", "green")
-        else:
-            singles.add(path)
-            with jobs.lock:
-                jobs.ready.appendleft(entry)
+                entry = jobs.ready.popleft() if len(strong) < BULK else None
+            if entry is None:
+                singles |= bulk_review(db, jobs, screen, strong)
+                continue
+            path, d = entry[0], db.load(entry[0])
+            result = review_one(db, jobs, screen, path, d)
+            if result == "next":
+                history.append(entry)
+            elif result == "again":
+                jobs.add((path, Path(d["root"]), path.stat(), d), path.name, first=True)
+            else:
+                singles.add(path)
+                with jobs.lock:
+                    jobs.ready.appendleft(entry)
                 if history:
-                    jobs.ready.appendleft(history.pop())
-                    singles.add(jobs.ready[0][0])
+                    back()
     n = {s: len(db.rows(s)) for s in ("approved", "skipped", "error")}
     say(
         f"\nReview complete: {n['approved']} approved, {n['skipped']} skipped, "
@@ -1145,6 +1235,8 @@ def review(db, args, jobs):
 
 
 def cmd_review(db, args, scan=False):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Fatal("Reviewing needs a terminal. Use 'scan' to only identify the files.")
     jobs = start_jobs(db, args)
     fresh = add_files(db, args, jobs) if scan else set()
     pending = [r for r in db.rows("pending") if r[0] not in fresh]
@@ -1153,7 +1245,7 @@ def cmd_review(db, args, scan=False):
         say(f"{len(pending) - len(waiting)} files to review are no longer there.", "yellow")
     with jobs.lock:
         jobs.ready.extend(entry for entry in waiting if entry not in jobs.ready)
-    review(db, args, jobs)
+    review(db, jobs)
 
 
 # ---------------------------------------------------------------- step 3: layout
@@ -1546,27 +1638,41 @@ def cmd_build(db, args):
             old = part
         ready.append((kind, p, d, old, dest, sig))
     done, failed = 0, []
-    for kind, p, d, old, dest, sig in track(ready, "Building", console=console):
-        say(str(dest.relative_to(db.lib)), "dim")
-        part = old if kind == "move" else tmp / f"new-{time.time_ns()}{p.suffix.lower()}"
-        try:
-            if kind == "copy":
-                shutil.copyfile(p, part)
-                write_tags(part, d["meta"], None if args.no_art else cover(d["meta"]))
-                now = mutagen.File(part)
-                if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
-                    raise ValueError("copy failed its check")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(part, dest)
-            db.placed(p, dest, sig)
-            if kind == "copy" and old and old.exists():
-                old.unlink()  # superseded copy we made earlier
-            done += 1
-        except (OSError, ValueError, mutagen.MutagenError) as e:
-            failed.append((p, e))
-            say(f"  problem: {e}", "yellow")
-            if kind == "copy" and part.exists():
-                part.unlink()
+    columns = (
+        TextColumn("Building"),
+        BarColumn(bar_width=30),
+        MofNCompleteColumn(),
+        TextColumn(
+            "{task.description}",
+            style="dim",
+            markup=False,
+            table_column=Column(ratio=1, no_wrap=True, overflow="ellipsis"),
+        ),
+    )
+    with Progress(*columns, console=console, expand=True, transient=True) as progress:
+        task = progress.add_task("", total=len(ready))
+        for kind, p, d, old, dest, sig in ready:
+            progress.update(task, description=str(dest.relative_to(db.lib)))
+            part = old if kind == "move" else tmp / f"new-{time.time_ns()}{p.suffix.lower()}"
+            try:
+                if kind == "copy":
+                    shutil.copyfile(p, part)
+                    write_tags(part, d["meta"], None if args.no_art else cover(d["meta"]))
+                    now = mutagen.File(part)
+                    if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
+                        raise ValueError("copy failed its check")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(part, dest)
+                db.placed(p, dest, sig)
+                if kind == "copy" and old and old.exists():
+                    old.unlink()  # superseded copy we made earlier
+                done += 1
+            except (OSError, ValueError, mutagen.MutagenError) as e:
+                failed.append((p, e))
+                say(f"Problem with {p.name}: {e}", "yellow")
+                if kind == "copy" and part.exists():
+                    part.unlink()
+            progress.advance(task)
     for folder in sorted((f for f in db.lib.rglob("*") if f.is_dir()), key=lambda f: -len(f.parts)):
         if not any(folder.iterdir()):
             folder.rmdir()

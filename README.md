@@ -39,7 +39,7 @@ music-sort run ~/Music -l ~/Sorted
 Files are identified in the background, and each one comes up for review as soon as it is ready. Press
 Enter to accept a match, or `r` to send it back for another try, with a hint if you have one. Quit at any
 time; the same command carries on where you left off. Nothing is copied until the end, when you confirm
-the planned folders.
+the planned folders. The keys are at the bottom of the screen, and `?` explains them.
 
 See `music-sort --help` for the individual steps and options.
 

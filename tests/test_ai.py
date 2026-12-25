@@ -5,8 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from music_sorter import cli
-from music_sorter.jobs import Gate
+from music_sorter import cli, jobs
 
 PATH = Path("/music/Daft Punk - One More Time.mp3")
 TAGS = {"title": "", "artist": "", "album": "", "genre": ""}
@@ -115,9 +114,11 @@ def test_choose_model(monkeypatch, installed, wanted, expected):
 
 
 def test_gate_spaces_calls_out_and_lets_the_user_go_first():
-    gate, order, threads = Gate(), [], []
+    gate, order, threads = jobs.Gate(), [], []
 
     def call(name):
+        if name.startswith("worker"):
+            jobs._here.job = jobs.Job(name)
         with gate.turn("test", gap=0.1):
             order.append((name, time.monotonic()))
 

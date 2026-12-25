@@ -8,8 +8,8 @@ import threading
 import time
 
 from rich.console import Console, Group
+from rich.panel import Panel
 from rich.progress_bar import ProgressBar
-from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
@@ -45,7 +45,7 @@ def doing(service, detail="", waiting=False):
 
 
 class Gate:
-    """Spaces out calls to one service. The person at the keyboard goes before the workers."""
+    """Spaces out calls to one service. What the user is waiting for goes before the workers."""
 
     def __init__(self):
         self.cond = threading.Condition()
@@ -57,7 +57,7 @@ class Gate:
     @contextlib.contextmanager
     def turn(self, service, gap=0.0, alone=False):
         """Wait until `gap` seconds after the last call, and for the last call to end if `alone`."""
-        urgent = threading.current_thread() is threading.main_thread()
+        urgent = getattr(_here, "job", None) is None
         with self.cond:
             self.urgent += urgent
             try:
@@ -103,14 +103,14 @@ class Jobs:
         self.order = itertools.count()
         self.lock = threading.Lock()
         self.ready = collections.deque()
-        self.active = []
+        self.slots = [None] * workers  # what each worker is on, in a fixed place on screen
         self.total = self.done = 0
         self.tally = collections.Counter()
         self.spent = collections.Counter()
         self.fatal = None
         self.started = time.monotonic()
-        for _ in range(workers):
-            threading.Thread(target=self._run, daemon=True).start()
+        for n in range(workers):
+            threading.Thread(target=self._run, args=(n,), daemon=True).start()
 
     def add(self, item, label, first=False):
         with self.lock:
@@ -121,21 +121,20 @@ class Jobs:
     def busy(self):
         return self.fatal is None and self.done < self.total
 
-    def _run(self):
+    def _run(self, slot):
         while True:
             _, _, item, label = self.todo.get()
             if self.fatal is not None:
                 return
             job = _here.job = Job(label)
-            with self.lock:
-                self.active.append(job)
+            self.slots[slot] = job
             entry = outcome = None
             try:
                 entry, outcome = self.work(item)
             except Exception as e:  # raised again on the main thread
                 self.fatal = self.fatal or e
             with self.lock:
-                self.active.remove(job)
+                self.slots[slot] = None
                 self.spent.update(job.spent)
                 if entry is not None:
                     self.ready.append(entry)
@@ -151,42 +150,39 @@ class Jobs:
         minutes = (time.monotonic() - self.started) / self.done * left / 60
         return f"about {max(1, round(minutes))} min left"
 
-    def _steps(self):
-        with self.lock:
-            active = list(self.active)
-        for job in active:
-            service, detail, since = job.now
-            yield job.label, service or "matching", detail, time.monotonic() - since
-
-    def line(self):
-        """One line, for the bottom of the screen while the user is answering a question."""
-        parts = [f"Identified {self.done}/{self.total}", f"{len(self.ready)} waiting for you"]
-        parts += [self.eta()] if self.eta() else []
-        steps = collections.Counter(service for _, service, _, _ in self._steps())
-        if steps:
-            parts.append("now: " + ", ".join(f"{s} ({n})" for s, n in steps.items()))
-        return " " + " | ".join(parts + list(notices.values()))
-
     def panel(self):
-        """The full picture, shown while there is nothing to review."""
-        head = Table.grid(padding=(0, 1))
+        """The work in progress, one fixed row per worker. Returns it with its height."""
+        head = Table.grid(padding=(0, 2))
         head.add_row(
-            Spinner("dots"),
-            f"Identified {self.done} of {self.total}",
+            f"Identified {self.done} of {self.total}" if self.total else "Nothing to identify",
             ProgressBar(total=max(self.total, 1), completed=self.done, width=30),
             Text(self.eta(), style="dim"),
         )
-        steps = Table.grid(padding=(0, 2))
-        steps.add_column(max_width=50, no_wrap=True, overflow="ellipsis")
-        for label, service, detail, seconds in self._steps():
-            style = "yellow" if seconds > SLOW else "dim"
-            steps.add_row(
-                Text("  " + label),
-                Text(service, style="cyan"),
-                Text(detail, style="dim"),
-                Text(f"{seconds:.0f}s", style=style),
-            )
-        return Group(head, steps, *(Text("! " + n, style="yellow") for n in notices.values()))
+        rows = Table.grid(padding=(0, 2), expand=True)
+        rows.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        rows.add_column(width=11, style="cyan", no_wrap=True)
+        rows.add_column(width=24, style="dim", no_wrap=True, overflow="ellipsis")
+        rows.add_column(width=5, justify="right")
+        slots = list(self.slots) if self.busy else []
+        for job in slots:
+            if job is None:
+                rows.add_row(Text("-", style="dim"))
+                continue
+            service, detail, since = job.now
+            seconds = time.monotonic() - since
+            time_text = Text(f"{seconds:.0f}s", style="yellow" if seconds > SLOW else "dim")
+            rows.add_row(Text(job.label), service or "matching", detail, time_text)
+        problems = [f"Stopped: {self.fatal}".splitlines()[0]] if self.fatal else []
+        problems += list(notices.values())
+        panel = Panel(
+            Group(head, rows) if slots else head,
+            title="Working" if slots else "Stopped" if self.fatal else "All files identified",
+            title_align="left",
+            subtitle=Text(" | ".join(problems), style="yellow") if problems else None,
+            subtitle_align="left",
+            border_style="yellow" if problems else "dim",
+        )
+        return panel, len(slots) + 3
 
     def timings(self):
         """Where the time went, per file. The biggest number is the bottleneck."""
