@@ -27,6 +27,9 @@ your setup:
 music-sort check --key YOURKEY
 ```
 
+The key is saved as plain text in `~/.music_sorter.json`, so you only give it once. To keep it out of
+that file, set the `ACOUSTID_KEY` environment variable instead.
+
 Scan, review and build a library:
 
 ```bash
