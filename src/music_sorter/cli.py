@@ -21,6 +21,7 @@ import base64
 import collections
 import concurrent.futures
 import difflib
+import importlib.metadata
 import json
 import os
 import re
@@ -2294,6 +2295,8 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    version = importlib.metadata.version("music-sorter")
+    ap.add_argument("--version", action="version", version=f"music-sort {version}")
     ap.add_argument("command", choices=["check", "run", "scan", "review", "verify"])
     ap.add_argument("paths", nargs="*", help="files or folders to scan or verify")
     ap.add_argument("-l", "--library", help="library folder ('check' saves it as the default)")

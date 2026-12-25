@@ -1,6 +1,6 @@
 [project]
 name = "music-sorter"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Identify, review, tag and file a messy music collection."
 readme = "README.md"
 authors = [{name = "Robert Taylor", email = "robert@humaticlabs.com"}]
@@ -21,8 +21,16 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.27", "hatch-vcs>=0.4"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"  # the latest git tag, such as v1.2.0
+fallback-version = "0.0.0"  # for a download without the git history
+
+[tool.uv]
+# Build again after a commit or a new tag, not only when this file changes
+cache-keys = [{file = "pyproject.toml"}, {git = {commit = true, tags = true}}]
 
 
 [tool.ruff]

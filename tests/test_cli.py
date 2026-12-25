@@ -1,3 +1,4 @@
+import re
 import sys
 import threading
 
@@ -199,3 +200,10 @@ def test_input_inside_the_library(monkeypatch, tmp_path, make_wav):
     song = make_wav(tmp_path / "lib" / "unsorted" / "a.wav")
     with pytest.raises(SystemExit, match="is in the library"):
         run(monkeypatch, "scan", song.parent, "-l", tmp_path / "lib", "--ai", "off")
+
+
+def test_version(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as e:
+        run(monkeypatch, "--version")
+    assert e.value.code == 0
+    assert re.fullmatch(r"music-sort \d+\.\S+\n", capsys.readouterr().out)

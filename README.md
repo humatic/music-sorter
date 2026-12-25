@@ -107,3 +107,10 @@ just setup    # create the environment
 just check    # lint and test
 just fmt      # fix formatting
 ```
+
+The version comes from the latest git tag. To release one:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
