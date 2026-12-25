@@ -97,8 +97,9 @@ class Job:
 class Jobs:
     """Runs work(item) -> (entry to review or None, outcome) on a few background threads."""
 
-    def __init__(self, work, workers):
+    def __init__(self, work, workers, counts=lambda: ()):
         self.work = work
+        self.counts = counts  # () -> (text, style) pairs to show in the title
         self.todo = queue.PriorityQueue()
         self.order = itertools.count()
         self.lock = threading.Lock()
@@ -108,6 +109,8 @@ class Jobs:
         self.tally = collections.Counter()
         self.spent = collections.Counter()
         self.fatal = None
+        self.go = threading.Event()  # cleared when something stops all the work
+        self.go.set()
         self.started = time.monotonic()
         for n in range(workers):
             threading.Thread(target=self._run, args=(n,), daemon=True).start()
@@ -121,17 +124,26 @@ class Jobs:
     def busy(self):
         return self.fatal is None and self.done < self.total
 
+    def resume(self):
+        """Carry on after everything was stopped."""
+        self.fatal = None
+        self.go.set()
+
     def _run(self, slot):
         while True:
-            _, _, item, label = self.todo.get()
-            if self.fatal is not None:
-                return
+            self.go.wait()
+            entry = self.todo.get()
+            if not self.go.is_set():
+                self.todo.put(entry)
+                continue
+            _, _, item, label = entry
             job = _here.job = Job(label)
             self.slots[slot] = job
             entry = outcome = None
             try:
                 entry, outcome = self.work(item)
             except Exception as e:  # raised again on the main thread
+                self.go.clear()
                 self.fatal = self.fatal or e
             with self.lock:
                 self.slots[slot] = None
@@ -174,9 +186,13 @@ class Jobs:
             rows.add_row(Text(job.label), service or "matching", detail, time_text)
         problems = [f"Stopped: {self.fatal}".splitlines()[0]] if self.fatal else []
         problems += list(notices.values())
+        title = Text("Working" if slots else "Stopped" if self.fatal else "All files identified")
+        for text, style in self.counts():
+            if text:
+                title.append("  |  ", "dim").append(text, style)
         panel = Panel(
             Group(head, rows) if slots else head,
-            title="Working" if slots else "Stopped" if self.fatal else "All files identified",
+            title=title,
             title_align="left",
             subtitle=Text(" | ".join(problems), style="yellow") if problems else None,
             subtitle_align="left",
@@ -195,3 +211,30 @@ class Jobs:
             work, wait = self.spent[s, False] / self.done, self.spent[s, True] / self.done
             table.add_row(s, f"{work:.1f}s", f"{wait:.1f}s")
         return table
+
+
+class Saver:
+    """Makes changes to the library in the background, strictly one after another."""
+
+    def __init__(self):
+        self.todo = queue.Queue()
+        self.now = ""  # what it is busy with
+        self.done = 0  # songs added in this run
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def add(self, call):
+        self.todo.put(call)
+
+    @property
+    def busy(self):
+        return self.todo.unfinished_tasks > 0
+
+    def _run(self):
+        while True:
+            call = self.todo.get()
+            try:
+                call()
+            except Exception as e:
+                notices["Saving"] = f"Saving failed: {type(e).__name__}: {e}"
+            self.now = ""
+            self.todo.task_done()

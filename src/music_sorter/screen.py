@@ -7,7 +7,6 @@ import time
 
 from prompt_toolkit.input import create_input
 from prompt_toolkit.keys import Keys
-from rich import box
 from rich.console import Group
 from rich.layout import Layout
 from rich.live import Live
@@ -25,6 +24,7 @@ NAMES = {
     Keys.Escape: "escape",
     Keys.ControlH: "backspace",
     Keys.ControlU: "clear",
+    Keys.ControlZ: "z",
 }
 
 
@@ -208,6 +208,6 @@ class Screen:
             table.add_row("", Text(name, style="bold underline"))
             for key, does in keys:
                 table.add_row(key, does)
-        end = Text("Press any key to go back", style="dim")
-        with self.over(Panel(Group(table, end), title="Help", box=box.ROUNDED, padding=(0, 2))):
+        end = "press any key to go back"
+        with self.over(Panel(table, title="Help", subtitle=end, padding=(0, 2))):
             self.key()

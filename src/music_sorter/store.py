@@ -4,6 +4,8 @@ config.json   settings: key, contact and model
 state.db      progress for every library
 cache.db      fingerprints, lookups and cover art; safe to delete
 plan.txt      what the last build did, or was going to do
+    failed.txt    what failed in the last run, if anything did
+    errors.log    details of unexpected errors
 """
 
 import hashlib
@@ -114,6 +116,8 @@ class DB(Database):
         self.lib = Path(library).expanduser().resolve()
         self.lib.mkdir(parents=True, exist_ok=True)
         self.name = str(self.lib)
+        if "problem" not in [column[1] for column in self.run("PRAGMA table_info(files)")]:
+            self.run("ALTER TABLE files ADD COLUMN problem TEXT")  # why it couldn't be saved
         self.releases = None
         self.claims = {}
         self._import_old()
@@ -136,7 +140,11 @@ class DB(Database):
                 digest = None  # the file is no longer there
             moved.append((self.name, path, digest, size, mtime, *rest))
         with self.lock, self.c:
-            self.c.executemany("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)", moved)
+            self.c.executemany(
+                "INSERT INTO files(library,path,hash,size,mtime,status,data,lib_path,built) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                moved,
+            )
         if moved:
             console.print(f"Moved the progress of {len(moved)} files to {HOME}.", markup=False)
 
@@ -177,12 +185,31 @@ class DB(Database):
 
     def placed(self, path, lib_path, built):
         self.run(
-            "UPDATE files SET lib_path=?, built=? WHERE library=? AND path=?",
-            str(lib_path),
+            "UPDATE files SET lib_path=?, built=?, problem=NULL WHERE library=? AND path=?",
+            str(lib_path) if lib_path else None,
             built,
             self.name,
             str(path),
         )
+
+    def snapshot(self, path):
+        """Everything that a decision can change: status, data, lib_path and built."""
+        sql = "SELECT status,data,lib_path,built FROM files WHERE library=? AND path=?"
+        return self.run(sql, self.name, str(path))[0]
+
+    def problem(self, path, why):
+        sql = "UPDATE files SET problem=? WHERE library=? AND path=?"
+        self.run(sql, why, self.name, str(path))
+
+    def failures(self):
+        """[(path, why)] for the files that need another try."""
+        rows = self.run(
+            "SELECT path,data,problem FROM files WHERE library=? AND "
+            "(status='error' OR (status='approved' AND problem IS NOT NULL)) ORDER BY path",
+            self.name,
+        )
+        found = [(Path(p), why or json.loads(d).get("error", "")) for p, d, why in rows]
+        return [(p, why) for p, why in found if p.exists() or why.startswith("not saved")]
 
     def rows(self, *status):
         marks = ",".join("?" * len(status))

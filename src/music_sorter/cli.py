@@ -2,9 +2,9 @@
 music-sort - identify, review, tag and file a messy music collection.
 
     music-sort check                          test your setup
-    music-sort run   PATH... -l LIBRARY       scan and review together, then build
+    music-sort run   PATH... -l LIBRARY       identify and review together
     music-sort scan  PATH... -l LIBRARY       identify files (unattended)
-    music-sort review -l LIBRARY              confirm matches
+    music-sort review -l LIBRARY              confirm matches; saves each one
     music-sort build  -l LIBRARY [--dry-run]  copy, tag and file
 
 Your original files are only ever read. Everything is written to LIBRARY.
@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -37,12 +38,13 @@ from mutagen import apev2, asf, flac, id3, mp4
 from rich import box
 from rich.console import Group
 from rich.live import Live
+from rich.panel import Panel
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 from rich.table import Column, Table
 from rich.text import Text
 
 from music_sorter import store
-from music_sorter.jobs import Fatal, Gate, Jobs, NetError, console, doing, notices
+from music_sorter.jobs import Fatal, Gate, Jobs, NetError, Saver, console, doing, notices
 from music_sorter.screen import Screen
 from music_sorter.store import DB, Cache, content_hash
 
@@ -726,13 +728,62 @@ def is_strong(data):
     return bool(data["cands"] and data["cands"][0]["strong"])
 
 
-def start_jobs(db, args):
-    """Start the workers. A finished file is saved, then put up for review."""
-    offline = [0]
+RETRIES = 1  # more rounds of tries for a file after a network problem, once the others are done
 
-    def work(item):
-        path, root, st, retry = item
-        digest = None
+
+class Session:
+    """One run on a library: the workers, the saving, and what the user decided."""
+
+    def __init__(self, db, args):
+        self.db, self.args = db, args
+        self.offline = 0  # network failures in a row
+        self.history = []  # decisions, for undo
+        self.cancelled = set()  # tickets of files that were sent back, but then undone
+        self.unsaved = {}  # path -> why it couldn't be saved; not tried again until asked
+        self.saver = Saver()
+        self.jobs = Jobs(self.work, WORKERS, self.counts)
+        self._announce()
+        for path, _, d, _, _ in db.rows("queued"):  # sent back, but not finished last time
+            if path.exists():
+                self.send_back(path, d)
+
+    def _announce(self):
+        def warn(service, text):
+            notices[service] = text  # stays visible while working
+            say(f"! {text}", "yellow")
+
+        if not self.args.key:
+            warn("AcoustID", "No AcoustID key: matching by name only. See 'music-sort check'")
+        if self.args.ai == "off":
+            say("AI is off, so matches are not double-checked.", "dim")
+        elif _ai["name"]:
+            say(f"AI: {_ai['name']}", "dim")
+        else:
+            missing = _ai["all"] and self.args.model
+            wanted = f"the model {self.args.model} isn't installed" if missing else ""
+            warn("AI", f"No AI: {wanted or 'Ollama is not running or has no model'}")
+
+    def counts(self):
+        """What to show next to the title of the work panel."""
+        failed = len(self.db.failures())
+        yield f"{self.saver.done} saved" if self.saver.done else "", "green"
+        yield f"saving {self.saver.now}" if self.saver.now else "", "cyan"
+        yield f"{failed} failed" if failed else "", "bold red"
+
+    # ------------------------------------------------------------ identifying
+    def add(self, path, root, st, retry=None, tries=0, first=False):
+        self.jobs.add((path, root, st, retry, tries), path.name, first)
+
+    def send_back(self, path, d):
+        self.add(path, Path(d["root"]), path.stat(), d, first=True)
+
+    def work(self, item):
+        """Identify a file and save the result. Runs on the workers."""
+        path, root, st, retry, tries = item
+        db, digest = self.db, None
+        ticket = (retry or {}).get("ticket")
+        if ticket and ticket in self.cancelled:
+            return None, None
         try:
             with doing("File", "reading its contents"):
                 digest = content_hash(path)
@@ -743,55 +794,137 @@ def start_jobs(db, args):
                     return None, "duplicate"
                 if known == "moved":
                     status, data = db.move(other, path, st, root)
-                    if not args.rescan:
+                    if not self.args.rescan:
                         return (path, is_strong(data)) if status == "pending" else None, "moved"
-            data = identify(path, root, args, digest, retry)
+            data = identify(path, root, self.args, digest, retry)
             if data["cands"]:
                 data["meta"] = enrich(
                     data["cands"][0], album_hint(data), db.releases_in_use(), data["tags"]["genre"]
                 )
-            db.put(path, st, digest, "pending", data)
-            offline[0] = 0
+            self.offline = 0
+            with db.lock:
+                if ticket and ticket in self.cancelled:
+                    return None, None
+                db.put(path, st, digest, "pending", data)
             if not data["cands"]:
                 return (path, False), "no match"
             strong = is_strong(data)
             return (path, strong), "strong" if strong else "to check"
-        except (NetError, ValueError, OSError, mutagen.MutagenError) as e:
-            offline[0] = offline[0] + 1 if isinstance(e, NetError) else 0
-            if retry:  # keep what we had
-                db.save(path, "pending", {**retry, "problem": str(e)})
-            else:
-                db.put(path, st, digest, "error", {"error": str(e)})
-            if offline[0] >= 5:
-                raise Fatal(
-                    "Five network failures in a row, so I stopped. Check your connection "
-                    f"and run the same command again; finished files are kept.\nLast problem: {e}"
-                )
-            return (path, False) if retry else None, "problem"
+        except Fatal:
+            db.put(path, st, digest, *self._failed(retry, root, "stopped before it was done"))
+            if retry:
+                self.jobs.ready.append((path, False))
+            raise
+        except Exception as e:
+            online = isinstance(e, NetError)
+            self.offline = self.offline + 1 if online else 0
+            with db.lock:
+                if ticket and ticket in self.cancelled:
+                    return None, None
+                db.put(path, st, digest, *self._failed(retry, root, explain(e)))
+            if self.offline >= 5:
+                self.offline = 0
+                if retry:
+                    self.jobs.ready.append((path, False))
+                raise Fatal(f"five network problems in a row. The last one: {e}")
+            if online and tries < RETRIES:
+                self.add(path, root, st, retry, tries + 1)
+                return None, None
+            return (path, False) if retry else None, "failed"
 
-    jobs = Jobs(work, WORKERS)
+    @staticmethod
+    def _failed(retry, root, why):
+        if retry:  # keep what we had
+            return "pending", {**retry, "problem": why}
+        return "error", {"error": why, "root": str(root)}
 
-    def warn(service, text):
-        notices[service] = text  # stays visible while working
-        say(f"! {text}", "yellow")
+    # ------------------------------------------------------------ deciding
+    def decide(self, label, changes, together=False):
+        """Carry out [(path, status, data)], remembering how things were."""
+        self.history.append((label, [(p, self.db.snapshot(p)) for p, _, _ in changes], together))
+        for path, status, data in changes:
+            self.db.save(path, status, data)
+        if any(status == "approved" for _, status, _ in changes):
+            self.save()
 
-    if not args.key:
-        warn("AcoustID", "No AcoustID key: matching by name only. See 'music-sort check'")
-    if args.ai == "off":
-        say("AI is off, so matches are not double-checked.", "dim")
-    elif _ai["name"]:
-        say(f"AI: {_ai['name']}", "dim")
-    else:
-        wanted = f"the model {args.model} isn't installed" if _ai["all"] and args.model else ""
-        warn("AI", f"No AI: {wanted or 'Ollama is not running or has no model'}")
-    for path, _, d, _, _ in db.rows("queued"):  # sent back, but not finished last time
-        if path.exists():
-            jobs.add((path, Path(d["root"]), path.stat(), d), path.name, first=True)
-    return jobs
+    def save(self):
+        """Bring the library up to date, in the background."""
+        if not self.args.dry_run:
+            self.saver.add(self._save)
+
+    def _save(self):
+        def step(text):
+            self.saver.now = text
+
+        plan = plan_library(self.db, self.args, skip=self.unsaved)
+        saved, failed = apply_plan(self.db, self.args, plan, step)
+        self.saver.done += saved
+        self.unsaved.update(failed)
+
+    def undo(self):
+        """Take back the last decision. Returns its label, and the file if it was about one."""
+        label, before, together = self.history.pop()
+        paths = [p for p, _ in before]
+        with self.db.lock:
+            for path, (status, data, _, _) in before:
+                self.cancelled.add(self.db.load(path).get("ticket"))
+                self.db.save(path, status, json.loads(data))
+                self.db.problem(path, None)
+                self.unsaved.pop(path, None)
+        entries = [(p, is_strong(json.loads(snap[1]))) for p, snap in before]
+        with self.jobs.lock:
+            rest = [entry for entry in self.jobs.ready if entry[0] not in paths]
+            self.jobs.ready.clear()
+            self.jobs.ready.extend(entries + rest)
+        if not self.args.dry_run:
+            self.saver.add(lambda: self._unsave(before))
+        return label, None if together else paths[0]
+
+    def _unsave(self, before):
+        """Undo what was written for these files, then let the others settle."""
+        for path, (_, _, lib_path, built) in before:
+            self.saver.now = f"undo of {path.name}"
+            try:
+                self.saver.done -= take_out(self.db, self.args, path, lib_path, built)
+            except Exception as e:
+                notices["Undo"] = f"Undo of {path.name} failed: {explain(e)}"
+        self._save()
+
+    # ------------------------------------------------------------ failures
+    def left(self):
+        """How many files nobody has looked at yet, not counting further tries."""
+        return sum(tries == 0 for _, _, (*_, tries), _ in list(self.jobs.todo.queue))
+
+    def try_again(self):
+        """Have another go at everything that failed."""
+        self.unsaved.clear()
+        queued = {item[0] for _, _, item, _ in list(self.jobs.todo.queue)}
+        for path, _, d, _, _ in self.db.rows("error"):
+            if path.exists() and path not in queued:
+                self.add(path, Path(d.get("root", path.parent)), path.stat())
+        self.jobs.resume()
+        self.save()
+
+    def finish(self):
+        """Wait for the last files to be saved."""
+        with console.status("Saving the last songs..."):
+            while self.saver.busy:
+                time.sleep(0.05)
 
 
-def add_files(db, args, jobs):
+def explain(e):
+    """Why something failed, in words. Surprises are also written down in full."""
+    if isinstance(e, (NetError, Fatal, ValueError, OSError, mutagen.MutagenError)):
+        return " ".join(str(e).split()) or type(e).__name__
+    with open(store.home() / "errors.log", "a", encoding="utf-8") as f:
+        trace = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+        f.write(f"{time.ctime()}\n{trace}\n")
+    return f"unexpected {type(e).__name__}: {e} (details in {store.home() / 'errors.log'})"
+
+
+def add_files(session):
     """Queue the files that still need identifying."""
+    db, args = session.db, session.args
     todo, odd = [], []
     with console.status("Looking for audio files..."):
         for p in args.paths:
@@ -821,26 +954,62 @@ def add_files(db, args, jobs):
     done = len(dict(todo)) - len(fresh)
     say(f"{len(dict(todo))} audio files found, {done} already done, {len(fresh)} to identify.")
     for f, root, st in fresh:
-        jobs.add((f, root, st, None), f.name)
+        session.add(f, root, st)
     return {f for f, _, _ in fresh}
 
 
-def report(jobs):
+def files(n):
+    return f"{n} file" if n == 1 else f"{n} files"
+
+
+def report(session):
+    """The last thing on screen. Returns the exit code: 1 if the user has to do something."""
+    jobs = session.jobs
     if jobs.done:
         found = ", ".join(f"{n} {k}" for k, n in jobs.tally.items())
-        say(f"\nFiles identified: {jobs.done} ({found or 'none'})")
+        say(f"\nFiles identified: {sum(jobs.tally.values())} ({found or 'none'})")
         console.print(jobs.timings())
-    if jobs.fatal:
-        raise jobs.fatal
+    n = {s: len(session.db.rows(s)) for s in ("approved", "pending", "skipped")}
+    say(f"\n{n['approved']} accepted, {n['pending']} to review, {n['skipped']} skipped.")
+    return report_failures(session.db, jobs.fatal, session.left())
+
+
+def report_failures(db, fatal=None, left=0):
+    """List what failed in failed.txt, and say so where it can't be missed."""
+    failures, path = db.failures(), store.home() / "failed.txt"
+    if failures:
+        lines = [f"Library: {db.lib}", "Run the same command again to retry these.", ""]
+        lines += [f"{p}\n    {why}" for p, why in failures]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+    if not failures and not left:
+        return 0
+    text = Text()
+    if fatal:
+        text.append(f"Stopped early: {fatal}\n", "bold")
+    if left:
+        text.append(f"Not identified yet: {files(left)}.\n")
+    for p, why in failures[:10]:
+        text.append(f"{p.name}\n").append(f"    {why}\n", "dim")
+    if len(failures) > 10:
+        text.append(f"... and {len(failures) - 10} more\n")
+    text.append("\nRun the same command again to retry", "bold yellow")
+    text.append(f".\nFull list: {path}" if failures else ".")
+    title = f"{files(len(failures))} FAILED" if failures else "NOT FINISHED"
+    say()
+    console.print(Panel(text, title=title, border_style="bold red", padding=(1, 2)))
+    return 1
 
 
 def cmd_scan(db, args):
-    jobs = start_jobs(db, args)
-    add_files(db, args, jobs)
+    session = Session(db, args)
+    add_files(session)
+    jobs = session.jobs
     with Live(get_renderable=lambda: jobs.panel()[0], console=console, transient=True):
         while jobs.busy:
             time.sleep(0.1)
-    report(jobs)
+    return report(session)
 
 
 # ---------------------------------------------------------------- step 2: review
@@ -865,12 +1034,13 @@ def describe(m):
     return s + (f", track {m['track']}" if m.get("track") else "")
 
 
-WAIT_KEYS = [("b", "back to the last one"), ("?", "help"), ("q", "save and quit")]
+WAIT_KEYS = [("z", "undo"), ("?", "help"), ("q", "save and quit")]
 BULK_KEYS = [
     ("Enter", "approve all but the marked ones"),
     ("\u2191\u2193", "move"),
     ("Space", "mark to check on its own"),
     ("s", "check all on their own"),
+    ("z", "undo"),
     ("?", "help"),
     ("q", "save and quit"),
 ]
@@ -886,7 +1056,7 @@ MATCH_KEYS = [
     ("n", "no album"),
     ("x", "skip"),
     ("p", "play"),
-    ("b", "back"),
+    ("z", "undo"),
     ("?", "help"),
     ("q", "quit"),
 ]
@@ -894,7 +1064,11 @@ HELP = [
     (
         "Accept",
         [
-            ("Enter", "Accept the highlighted match. Up and Down highlight another one."),
+            (
+                "Enter",
+                "Accept the highlighted match, and save it to the library now. "
+                "Up and Down highlight another one.",
+            ),
             ("1-5", "Accept the match with that number."),
             ("n", "Accept the highlighted match, but without an album."),
             ("k", "Keep the artist and title the file already has."),
@@ -919,16 +1093,20 @@ HELP = [
         "Other",
         [
             ("p", "Play the file."),
-            ("b", "Go back to the previous file."),
+            (
+                "z",
+                "Undo the last decision, and take what it saved out of the library. "
+                "Repeat to go further back.",
+            ),
             ("q", "Quit. Everything is saved; run the same command to carry on."),
         ],
     ),
 ]
 
 
-def bulk_review(db, jobs, screen, paths):
+def bulk_review(session, screen, paths):
     """Offer a list of strong matches at once. Returns those to check one at a time."""
-    page = [(p, db.load(p)) for p in paths]
+    jobs, page = session.jobs, [(p, session.db.load(p)) for p in paths]
     marked, at = set(), 0
     screen.forget()
     while True:
@@ -953,6 +1131,9 @@ def bulk_review(db, jobs, screen, paths):
             screen.help(HELP)
         elif key == "s":
             return set(paths)
+        elif key == "z":
+            undo(session, screen)
+            return set()
         elif key in ("up", "down"):
             at = max(0, min(len(page) - 1, at + (1 if key == "down" else -1)))
         elif key == " ":
@@ -960,14 +1141,15 @@ def bulk_review(db, jobs, screen, paths):
             at = min(len(page) - 1, at + 1)
         elif key == "enter":
             break
-    for p, d in page:
-        if p not in marked:
-            db.save(p, "approved", d)
+    accepted = [(p, "approved", d) for p, d in page if p not in marked]
     with jobs.lock:
         left = [entry for entry in jobs.ready if entry[0] not in paths or entry[0] in marked]
         jobs.ready.clear()
         jobs.ready.extend(left)
-    screen.say(f"{len(page) - len(marked)} approved", "green")
+    if accepted:
+        label = f"accepted {len(accepted)} strong matches"
+        session.decide(label, accepted, together=True)
+        screen.say(label.capitalize(), "green")
     return marked
 
 
@@ -1042,9 +1224,15 @@ def match_table(d, offset, chosen):
     return table
 
 
-def review_one(db, jobs, screen, path, d):
-    """Returns 'next', 'back' or 'again' (identify it once more)."""
+def review_one(session, screen, path, d):
+    """Have the user decide about a file. Returns 'undo' if they want the previous one back."""
     at, stem, t = 0, path.stem, d["tags"]
+    db, jobs = session.db, session.jobs
+
+    def accept():
+        name = f"{d['meta']['artist']} - {d['meta']['title']}"
+        session.decide(f"accepted {name}", [(path, "approved", d)])
+        screen.say(f"Accepted {name}  |  {describe(d['meta'])}", "green")
 
     def details(c):
         return enrich(c, album_hint(d), db.releases_in_use(), t["genre"])
@@ -1064,8 +1252,10 @@ def review_one(db, jobs, screen, path, d):
         try:
             if a == "q":
                 raise KeyboardInterrupt
-            elif a == "b":
-                return "back"
+            elif a == "z":
+                if session.history:
+                    return "undo"
+                screen.say("Nothing to undo", "yellow")
             elif a == "?":
                 screen.help(HELP)
             elif a in ("up", "down"):
@@ -1073,9 +1263,9 @@ def review_one(db, jobs, screen, path, d):
             elif a == "p":
                 screen.say(play(path) or "Playing", "cyan")
             elif a == "x":
-                db.save(path, "skipped", d)
+                session.decide(f"skipped {path.name}", [(path, "skipped", d)])
                 screen.say(f"Skipped {path.name}", "yellow")
-                return "next"
+                return
             elif a == "r":
                 if not path.exists():
                     screen.say("The file is no longer there", "yellow")
@@ -1086,10 +1276,12 @@ def review_one(db, jobs, screen, path, d):
                 seen = [c["id"] for c in cands[: offset + SHORTLIST]]
                 d["note"] = note
                 d["rejected"] = list(dict.fromkeys(d.get("rejected", []) + seen))
+                d["ticket"] = time.time_ns()
                 d.pop("problem", None)
-                db.save(path, "queued", d)
+                session.decide(f"sent back {path.name}", [(path, "queued", d)])
+                session.send_back(path, d)
                 screen.say("Sent back. It will come up again when it's done", "green")
-                return "again"
+                return
             elif a in ("enter", "n") or (a.isdigit() and 1 <= int(a) <= SHORTLIST):
                 i = offset + int(a) - 1 if a.isdigit() else at
                 if i >= len(cands):
@@ -1101,10 +1293,7 @@ def review_one(db, jobs, screen, path, d):
                     d["cands"] = [cands[i]] + cands[:i] + cands[i + 1 :]
                 if a == "n":
                     d["meta"] = drop_album(d["meta"])
-                m = d["meta"]
-                screen.say(f"Saved {m['artist']} - {m['title']}  |  {describe(m)}", "green")
-                db.save(path, "approved", d)
-                return "next"
+                return accept()
             elif a == "m":
                 more = screen.wait(
                     "Searching MusicBrainz more widely...",
@@ -1173,79 +1362,141 @@ def review_one(db, jobs, screen, path, d):
                     screen.say(why if a == "e" else f"{why}, so use e instead", "yellow")
                     continue
                 d["meta"] = manual_meta(g["artist"], g["title"], g["album"], g["year"], g["genre"])
-                db.save(path, "approved", d)
-                screen.say(f"Saved {g['artist']} - {g['title']}", "green")
-                return "next"
+                return accept()
         except NetError as e:
             screen.say(f"Network problem: {e}", "yellow")
 
 
-def review(db, jobs):
+def finish_line(session, screen):
+    """Everything is dealt with. Returns whether the user is done too."""
+    jobs, saver = session.jobs, session.saver
+    screen.show("Finishing", Text("Saving the last songs..."), WAIT_KEYS)
+    key = screen.key(until=lambda: not saver.busy)
+    if key == "q":
+        raise KeyboardInterrupt
+    if key == "z":
+        undo(session, screen)
+        return False
+    if saver.busy:
+        return False
+    failures, left = session.db.failures(), session.left()
+    if not (failures or left or session.history):
+        return True
+    text = Text()
+    if jobs.fatal:
+        text.append(f"Stopped early: {jobs.fatal}\n", "bold red")
+    if left:
+        text.append(f"Not identified yet: {files(left)}.\n", "bold red")
+    if failures:
+        text.append(f"{files(len(failures))} FAILED:\n", "bold red")
+        fits = max(1, screen.room() - 7)
+        for p, why in failures[:fits]:
+            text.append(f"  {p.name}: ").append(f"{why}\n", "dim")
+        if len(failures) > fits:
+            text.append(f"  ... and {len(failures) - fits} more\n")
+        text.append("\n")
+    if failures or left:
+        text.append("Press t to try again now", "bold yellow")
+        text.append(", or run the same command again later.")
+    else:
+        text.append(f"All done. Songs saved in this run: {saver.done}\n", "green")
+        text.append(str(session.db.lib), "dim")
+    text.no_wrap, text.overflow = True, "ellipsis"
+    keys = [("t", "try again")] if failures or left else []
+    keys += [("z", "undo")] if session.history else []
+    screen.forget()
+    keys.append(("q", "quit") if failures or left else ("Enter", "finish"))
+    screen.show("Not finished" if failures or left else "Finished", text, keys)
+    while True:
+        key = screen.key()
+        if key == "t" and (failures or left):
+            session.try_again()
+            screen.say("Trying again", "cyan")
+            return False
+        if key == "z" and undo(session, screen):
+            return False
+        if key == "q" or (key == "enter" and not (failures or left)):
+            return True
+
+
+def undo(session, screen):
+    """Undo the last decision. Returns whether there was one."""
+    if not session.history:
+        screen.say("Nothing to undo", "yellow")
+        return False
+    label, path = session.undo()
+    if path:
+        screen.singles.add(path)
+    screen.say(f"Undone: {label}", "yellow")
+    return True
+
+
+def review(session):
     """Put files in front of the user as soon as they are ready, until all are dealt with."""
-    history, singles = [], set()
-
-    def back():
-        entry = history.pop()
-        singles.add(entry[0])
-        with jobs.lock:
-            jobs.ready.appendleft(entry)
-
+    db, jobs = session.db, session.jobs
     with Screen(jobs.panel) as screen:
+        singles = screen.singles = set()  # not to be offered in a list
         while True:
-            while jobs.busy and not jobs.ready:
-                text = Text("\nNothing to review yet. Files show up here as they are identified.")
+            if jobs.busy and not jobs.ready:
+                text = Text("Nothing to review yet. Files show up here as they are identified.")
                 screen.show("Your turn", text, WAIT_KEYS)
                 key = screen.key(until=lambda: jobs.ready or not jobs.busy)
                 if key == "q":
                     raise KeyboardInterrupt
                 elif key == "?":
                     screen.help(HELP)
-                elif key == "b" and history:
-                    back()
+                elif key == "z":
+                    undo(session, screen)
+                continue
             screen.keys = BULK_KEYS
             fits = max(BULK, min(20, screen.room() - 3))
             with jobs.lock:
                 strong = [p for p, s in jobs.ready if s and p not in singles][:fits]
-                if not jobs.ready:
-                    if jobs.busy:
-                        continue
-                    break
-                entry = jobs.ready.popleft() if len(strong) < BULK else None
-            if entry is None:
-                singles |= bulk_review(db, jobs, screen, strong)
-                continue
-            path, d = entry[0], db.load(entry[0])
-            result = review_one(db, jobs, screen, path, d)
-            if result == "next":
-                history.append(entry)
-            elif result == "again":
-                jobs.add((path, Path(d["root"]), path.stat(), d), path.name, first=True)
-            else:
-                singles.add(path)
-                with jobs.lock:
-                    jobs.ready.appendleft(entry)
-                if history:
-                    back()
-    n = {s: len(db.rows(s)) for s in ("approved", "skipped", "error")}
-    say(
-        f"\nReview complete: {n['approved']} approved, {n['skipped']} skipped, "
-        f"{n['error']} unreadable or failed."
-    )
-    report(jobs)
+                entry = jobs.ready.popleft() if jobs.ready and len(strong) < BULK else None
+            if len(strong) >= BULK:
+                singles |= bulk_review(session, screen, strong)
+            elif entry:
+                path = entry[0]
+                if db.get(path)[2] != "pending":
+                    continue  # decided in the meantime
+                if review_one(session, screen, path, db.load(path)) == "undo":
+                    singles.add(path)
+                    with jobs.lock:
+                        jobs.ready.appendleft(entry)
+                    undo(session, screen)
+            elif finish_line(session, screen):
+                break
+
+
+def at_terminal():
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def cmd_review(db, args, scan=False):
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not at_terminal():
         raise Fatal("Reviewing needs a terminal. Use 'scan' to only identify the files.")
-    jobs = start_jobs(db, args)
-    fresh = add_files(db, args, jobs) if scan else set()
+    session = Session(db, args)
+    jobs = session.jobs
+    fresh = add_files(session) if scan else set()
     pending = [r for r in db.rows("pending") if r[0] not in fresh]
     waiting = [(p, is_strong(d)) for p, _, d, _, _ in pending if p.exists()]
     if len(waiting) < len(pending):
         say(f"{len(pending) - len(waiting)} files to review are no longer there.", "yellow")
     with jobs.lock:
         jobs.ready.extend(entry for entry in waiting if entry not in jobs.ready)
-    review(db, jobs)
+    session.save()  # anything accepted earlier that isn't in the library yet
+    stopped = False
+    try:
+        review(session)
+    except KeyboardInterrupt:
+        stopped = True
+    session.finish()
+    code = report(session)
+    if stopped:
+        say("\nStopped. Everything so far is saved; run the same command to carry on.")
+    elif args.dry_run:
+        cmd_build(db, args)
+    return code
 
 
 # ---------------------------------------------------------------- step 3: layout
@@ -1544,42 +1795,61 @@ def write_tags(path, m, art):
 
 
 # ---------------------------------------------------------------- step 3: build
+Step = collections.namedtuple("Step", "kind path data old dest sig built")
+Plan = collections.namedtuple("Plan", "songs folders steps dupes")
+
+
 def quality(path, d):
     return (path.suffix.lower() in LOSSLESS, d["tags"].get("bitrate", 0))
 
 
-def cmd_build(db, args):
+def one_per_song(group, keep_all):
+    """Which of these files for the same song belong in the library."""
+    group = sorted(group, key=lambda r: quality(r[0], r[2]), reverse=True)
+    placed = [r for r in group if r[3]]
+    if keep_all:
+        return group
+    if not placed:
+        return group[:1]
+    best, worst = group[0], placed[-1]
+    better = quality(best[0], best[2]) > quality(placed[0][0], placed[0][2])
+    if better and worst[0].exists():  # else its copy in the library may be the only one
+        return [best, *placed[:-1]]
+    return placed
+
+
+def plan_library(db, args, skip=()):
+    """What it takes to get every accepted file in its place. Changes nothing."""
     rows = db.rows("approved")
-    if not rows:
-        say("\nNothing approved yet.")
-        return
     hashes = db.hashes()
     originals = {hashes[r[0]]: r for r in rows if hashes[r[0]]}
     for p, s, _, lib, built in db.rows("duplicate"):  # stand in for the file they equal
         if hashes[p] in originals:
             rows.append((p, s, originals[hashes[p]][2], lib, built))
-    # One copy per song: whatever is already in the library, else the best quality.
     groups = collections.defaultdict(list)
     for r in rows:
         m = r[2]["meta"]
         groups[m.get("mb_recording") or hashes[r[0]] or str(r[0])].append(r)
-    chosen, dupes = [], []
-    for g in groups.values():
-        g.sort(key=lambda r: (bool(r[3]), quality(r[0], r[2])), reverse=True)
-        n = len(g) if args.keep_duplicates else max(1, sum(bool(r[3]) for r in g))
-        chosen += g[:n]
-        dupes += [(r[0], g[0][0]) for r in g[n:]]
+    chosen, dupes, steps = [], [], []
+    for group in groups.values():
+        keep = one_per_song(group, args.keep_duplicates)
+        chosen += keep
+        for r in group:
+            if r not in keep:
+                dupes.append((r[0], keep[0][0]))
+                if r[3]:
+                    steps.append(Step("drop", r[0], r[2], Path(r[3]), None, "", r[4]))
     chosen.sort(key=lambda r: str(r[0]))
 
-    rel = plan_layout(
+    folders = plan_layout(
         [(str(p), d["meta"], p.suffix.lower()) for p, _, d, _, _ in chosen],
         args.album_min,
         args.artist_min,
     )
     ours = {os.path.normcase(lib).lower() for *_, lib, _ in rows if lib}
-    taken, jobs = set(), []
+    taken = set()
     for p, _, d, old, built in chosen:
-        want = db.lib / rel[str(p)]
+        want = db.lib / folders[str(p)]
         dest, n = want, 2
         while str(dest).lower() in taken or (
             dest.exists() and os.path.normcase(str(dest)).lower() not in ours
@@ -1589,55 +1859,152 @@ def cmd_build(db, args):
         sig = json.dumps(d["meta"], sort_keys=True)
         if old and Path(old).exists() and built == sig:
             if str(dest) != old:
-                jobs.append(("move", p, d, Path(old), dest, sig))
-        else:
-            jobs.append(("copy", p, d, Path(old) if old else None, dest, sig))
+                steps.append(Step("move", p, d, Path(old), dest, sig, built))
+        elif p not in skip:
+            steps.append(Step("copy", p, d, Path(old) if old else None, dest, sig, built))
+    tree = collections.Counter(str(f.parent) for f in folders.values())
+    return Plan(len(chosen), tree, steps, dupes)
 
-    tree = collections.Counter(str(rel[str(p)].parent) for p, *_ in chosen)
-    table = Table(title=f"Planned library: {len(chosen)} songs", title_justify="left")
+
+def scratch(db):
+    """A folder for unfinished files, on the same disk as the library so that moves are instant."""
+    tmp = db.lib / ".music-sorter-tmp"
+    tmp.mkdir(exist_ok=True)
+    return tmp
+
+
+def write_copy(args, path, d, meta, part):
+    """Copy a file and tag the copy. The original is only read."""
+    try:
+        shutil.copyfile(path, part)
+        write_tags(part, meta, None if args.no_art else cover(meta))
+        now = mutagen.File(part)
+        if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
+            raise ValueError("the copy failed its check")
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def prune(db, folder):
+    """Remove folders that we emptied."""
+    while db.lib in folder.parents and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
+def apply_plan(db, args, plan, step=lambda text: None):
+    """Carry out a plan. Returns how many songs were added, and {path: why} for failures."""
+    added, failed, left = 0, {}, set()
+    if not plan.steps:
+        return added, failed
+    tmp = scratch(db)
+    for stray in tmp.glob("new-*"):  # from a run that was cut off
+        stray.unlink()
+    # Clear every file that is changing place out of the way first, so swaps can't collide.
+    ready = []
+    for n, s in enumerate(plan.steps):
+        part = None
+        if s.kind == "drop":
+            s.old.unlink(missing_ok=True)
+            db.placed(s.path, None, None)
+        elif s.old and s.old.exists():
+            part = tmp / f"{time.time_ns()}-{n}{s.old.suffix}"
+            os.replace(s.old, part)
+            db.placed(s.path, part, s.built)
+        if s.old:
+            left.add(s.old.parent)
+        if s.kind != "drop":
+            ready.append((s, part))
+    for s, part in ready:
+        step(str(s.dest.relative_to(db.lib)))
+        try:
+            if s.kind == "copy":
+                new = tmp / f"new-{time.time_ns()}{s.path.suffix.lower()}"
+                write_copy(args, s.path, s.data, s.data["meta"], new)
+            else:
+                new = part
+            s.dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(new, s.dest)
+            db.placed(s.path, s.dest, s.sig)
+            if s.kind == "copy":
+                added += 1
+                if part:
+                    part.unlink()  # superseded copy we made earlier
+        except Exception as e:
+            failed[s.path] = explain(e)
+            if part and part.exists() and not s.old.exists():  # put it back
+                s.old.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(part, s.old)
+                db.placed(s.path, s.old, s.built)
+            db.problem(s.path, f"not saved: {failed[s.path]}")
+    for folder in [*left, tmp]:
+        prune(db, folder)
+    return added, failed
+
+
+def take_out(db, args, path, lib_path, built):
+    """Undo the saving of a file: remove our copy, or bring back the one it replaced.
+
+    Returns how many songs that takes out of the library."""
+    _, _, now, now_built = db.snapshot(path)
+    if not now or now_built == built:
+        return 0  # nothing was written
+    if not path.exists():
+        raise OSError("the original is gone, so the copy in the library is kept")
+    now = Path(now)
+    if lib_path:  # it was in the library before, with other tags
+        new = scratch(db) / f"new-{time.time_ns()}{path.suffix.lower()}"
+        write_copy(args, path, db.load(path), json.loads(built), new)
+        os.replace(new, now)
+        db.placed(path, now, built)
+        prune(db, new.parent)
+        return 0
+    now.unlink(missing_ok=True)
+    db.placed(path, None, None)
+    prune(db, now.parent)
+    return 1
+
+
+def cmd_build(db, args):
+    plan = plan_library(db, args)
+    if not plan.songs:
+        say("\nNothing accepted yet.")
+        return 0
+    table = Table(title=f"Library: {plan.songs} songs", title_justify="left")
     table.add_column("Folder", overflow="fold")
     table.add_column("Songs", justify="right")
-    for folder, n in sorted(tree.items())[:40]:
+    for folder, n in sorted(plan.folders.items())[:40]:
         table.add_row(Text(folder), str(n))
-    if len(tree) > 40:
-        table.add_row(Text(f"... and {len(tree) - 40} more folders", style="dim"), "")
+    if len(plan.folders) > 40:
+        table.add_row(Text(f"... and {len(plan.folders) - 40} more folders", style="dim"), "")
     say()
     console.print(table)
-    kinds = collections.Counter(j[0] for j in jobs)
+    kinds = collections.Counter(s.kind for s in plan.steps)
     say(
-        f"\n{kinds['copy']} to copy and tag, {kinds['move']} already in the library but "
-        f"better placed elsewhere now, {len(chosen) - len(jobs)} unchanged."
+        f"\n{kinds['copy']} to copy and tag, {kinds['move']} to move to a better place, "
+        f"{kinds['drop']} to replace by a better copy, "
+        f"{plan.songs - kinds['copy'] - kinds['move']} unchanged."
     )
     lines = [
-        f"{k.upper()}\t{old if k == 'move' else p}\t->\t{dest}" for k, p, d, old, dest, _ in jobs
+        f"{s.kind.upper()}\t{s.path if s.kind == 'copy' else s.old}\t->\t{s.dest or '(removed)'}"
+        for s in plan.steps
     ]
-    lines += [f"DUPLICATE\t{a}\tsame song as\t{b}" for a, b in dupes]
-    plan = store.home() / "plan.txt"
-    plan.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if dupes:
-        say(f"{len(dupes)} duplicates left out (use --keep-duplicates to include them).")
-    say(f"Full list: {plan}")
-    if args.dry_run or not jobs:
-        return
-    need = sum(p.stat().st_size for k, p, *_ in jobs if k == "copy" and p.exists())
+    lines += [f"DUPLICATE\t{a}\tsame song as\t{b}" for a, b in plan.dupes]
+    path = store.home() / "plan.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if plan.dupes:
+        say(f"{len(plan.dupes)} duplicates left out (use --keep-duplicates to include them).")
+    say(f"Full list: {path}")
+    if args.dry_run or not plan.steps:
+        return 0
+    copies = [s.path for s in plan.steps if s.kind == "copy" and s.path.exists()]
+    need = sum(p.stat().st_size for p in copies)
     if need * 1.05 > shutil.disk_usage(db.lib).free:
         raise Fatal(f"Not enough free space: about {need / 1e9:.1f} GB is needed.")
     if ask("\nGo ahead? [y/N] ").lower() not in ("y", "yes"):
         say("Nothing changed.")
-        return
-
-    tmp = db.lib / ".music-sorter-tmp"  # on the same disk, so that moves are instant
-    tmp.mkdir(exist_ok=True)
-    # Clear every file that is changing place out of the way first, so swaps can't collide.
-    ready = []
-    for n, (kind, p, d, old, dest, sig) in enumerate(jobs):
-        if old and old.exists():
-            part = tmp / f"{time.time_ns()}-{n}{old.suffix}"
-            os.replace(old, part)
-            db.placed(p, part, sig if kind == "move" else "")
-            old = part
-        ready.append((kind, p, d, old, dest, sig))
-    done, failed = 0, []
+        return 0
     columns = (
         TextColumn("Building"),
         BarColumn(bar_width=30),
@@ -1650,35 +2017,12 @@ def cmd_build(db, args):
         ),
     )
     with Progress(*columns, console=console, expand=True, transient=True) as progress:
-        task = progress.add_task("", total=len(ready))
-        for kind, p, d, old, dest, sig in ready:
-            progress.update(task, description=str(dest.relative_to(db.lib)))
-            part = old if kind == "move" else tmp / f"new-{time.time_ns()}{p.suffix.lower()}"
-            try:
-                if kind == "copy":
-                    shutil.copyfile(p, part)
-                    write_tags(part, d["meta"], None if args.no_art else cover(d["meta"]))
-                    now = mutagen.File(part)
-                    if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
-                        raise ValueError("copy failed its check")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(part, dest)
-                db.placed(p, dest, sig)
-                if kind == "copy" and old and old.exists():
-                    old.unlink()  # superseded copy we made earlier
-                done += 1
-            except (OSError, ValueError, mutagen.MutagenError) as e:
-                failed.append((p, e))
-                say(f"Problem with {p.name}: {e}", "yellow")
-                if kind == "copy" and part.exists():
-                    part.unlink()
-            progress.advance(task)
-    for folder in sorted((f for f in db.lib.rglob("*") if f.is_dir()), key=lambda f: -len(f.parts)):
-        if not any(folder.iterdir()):
-            folder.rmdir()
-    say(f"\nDone: {done} songs filed in {db.lib}. Originals untouched.")
-    if failed:
-        say(f"{len(failed)} failed; run build again to retry them.")
+        task = progress.add_task("", total=kinds["copy"] + kinds["move"], completed=-1)
+        added, _ = apply_plan(
+            db, args, plan, lambda text: progress.update(task, advance=1, description=text)
+        )
+    say(f"\nDone: {added} songs added to {db.lib}. Originals untouched.")
+    return report_failures(db)
 
 
 # ---------------------------------------------------------------- setup check
@@ -1810,11 +2154,10 @@ def main():
             ap.error("please give at least one file or folder to scan")
         db = DB(args.library)
         if args.command == "scan":
-            cmd_scan(db, args)
-        if args.command in ("run", "review"):
-            cmd_review(db, args, scan=args.command == "run")
-        if args.command in ("run", "build"):
-            cmd_build(db, args)
+            return cmd_scan(db, args)
+        if args.command == "build":
+            return cmd_build(db, args)
+        return cmd_review(db, args, scan=args.command == "run")
     except KeyboardInterrupt:
         say("\nStopped. Progress is saved; run the same command to carry on.")
     except Fatal as e:

@@ -8,7 +8,7 @@ from music_sorter import cli
 
 def run(monkeypatch, *argv):
     monkeypatch.setattr(sys, "argv", ["music-sort", *map(str, argv)])
-    cli.main()
+    return cli.main()
 
 
 def test_help(monkeypatch, capsys):
@@ -49,8 +49,8 @@ def test_scan_review_build(monkeypatch, tmp_path, make_wav, online, press):
     run(monkeypatch, "scan", song.parent, "-l", lib, "--ai", "off")
     assert [r[0] for r in cli.DB(lib).rows("pending")] == [song]
 
-    press("?", " ", "down", "enter")
-    run(monkeypatch, "review", "-l", lib, "--ai", "off")
+    press("?", " ", "down", "enter", "enter")
+    run(monkeypatch, "review", "-l", lib, "--ai", "off", "--dry-run")
     assert [r[0] for r in cli.DB(lib).rows("approved")] == [song]
 
     built = lib / "Various Artists" / "Daft Punk - One More Time.wav"
@@ -80,7 +80,7 @@ def test_review_starts_before_identifying_ends(monkeypatch, tmp_path, make_wav, 
     original = cli.review_one
     monkeypatch.setattr(cli, "by_sound", by_sound)
     monkeypatch.setattr(cli, "review_one", review_one)
-    press("enter", "enter")
+    press("enter", "enter", "enter")
     run(monkeypatch, "run", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off", "--dry-run")
     assert len(cli.DB(tmp_path / "lib").rows("approved")) == 2
 
@@ -95,7 +95,7 @@ def test_sent_back_files_are_identified_again(monkeypatch, tmp_path, make_wav, o
         return [better] if limit == 25 else []
 
     monkeypatch.setattr(cli, "by_text", by_text)
-    press("r", "=try harder", "enter", "enter")
+    press("r", "=try harder", "enter", "enter", "enter")
     run(monkeypatch, "run", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off", "--dry-run")
     ((_, _, data, _, _),) = cli.DB(tmp_path / "lib").rows("approved")
     assert searches == [10, 25]
@@ -108,7 +108,7 @@ def test_strong_matches_are_offered_together(monkeypatch, tmp_path, make_wav, on
         make_wav(tmp_path / "in" / f"{n}" / "Daft Punk - One More Time.wav")
     lib = tmp_path / "lib"
     run(monkeypatch, "scan", tmp_path / "in", "-l", lib, "--ai", "off")
-    press("down", " ", "enter", "x")  # mark number 2, approve the rest; then skip it
+    press("down", " ", "enter", "x", "enter")  # mark number 2, approve the rest; then skip it
     run(monkeypatch, "review", "-l", lib, "--ai", "off")
     db = cli.DB(lib)
     assert len(db.rows("approved")) == 5
@@ -125,7 +125,7 @@ def test_search_edit_and_back(monkeypatch, tmp_path, make_wav, online, press):
     # search, look at the second match, then type everything by hand
     press("s", "=Queen", "enter", "=Flash", "enter", "down", "up")
     press("e", *["backspace"] * 40, "=Me", "enter", *["backspace"] * 40, "=Mine", "enter")
-    press(*["backspace"] * 40, "enter", "=1999", "enter")
+    press(*["backspace"] * 40, "enter", "=1999", "enter", "enter")
     run(monkeypatch, *scan)
     ((_, _, data, _, _),) = cli.DB(lib).rows("approved")
     assert data["cands"][0]["title"] == "Flash"
@@ -139,7 +139,7 @@ def test_review_needs_a_terminal(monkeypatch, tmp_path):
     assert "needs a terminal" in str(e.value)
 
 
-def test_network_failures_stop_the_run(monkeypatch, tmp_path, make_wav):
+def test_network_failures_stop_the_run(monkeypatch, tmp_path, make_wav, capsys):
     for n in range(8):
         make_wav(tmp_path / "in" / f"Song {n}.wav")
 
@@ -147,9 +147,8 @@ def test_network_failures_stop_the_run(monkeypatch, tmp_path, make_wav):
         raise cli.NetError("down")
 
     monkeypatch.setattr(cli, "by_sound", by_sound)
-    with pytest.raises(SystemExit) as e:
-        run(monkeypatch, "scan", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off")
-    assert "Five network failures" in str(e.value)
+    assert run(monkeypatch, "scan", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off") == 1
+    assert "five network problems in a row" in capsys.readouterr().out
 
 
 def test_duplicates_and_moved_files(monkeypatch, tmp_path, make_wav, online, press):
@@ -162,10 +161,8 @@ def test_duplicates_and_moved_files(monkeypatch, tmp_path, make_wav, online, pre
     db = cli.DB(lib)
     assert len(db.rows("pending")) == len(db.rows("duplicate")) == 1
 
-    press("enter")
-    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    press("enter", "enter")
     run(monkeypatch, "review", "-l", lib, "--ai", "off")
-    run(monkeypatch, "build", "-l", lib, "--no-art")
     assert len(list(lib.rglob("*.wav"))) == 1
 
     for f in list(songs.iterdir()):

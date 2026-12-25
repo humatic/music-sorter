@@ -1,5 +1,4 @@
 import itertools
-import sys
 import time
 import wave
 from types import SimpleNamespace
@@ -78,6 +77,5 @@ def press(monkeypatch):
             todo.extend(key[1:] if key.startswith("=") else [key])
 
     monkeypatch.setattr(cli, "Screen", Scripted)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(cli, "at_terminal", lambda: True)
     return script
