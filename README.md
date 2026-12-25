@@ -1,7 +1,21 @@
 # music-sorter
 
-Identify, review, tag and file a messy music collection. Your original files are only ever read;
-everything is written to a separate library folder.
+Turn a folder of badly named music files into a tidy, tagged library.
+
+```
+Before                                        After
+unsorted/                                     Music/
+  03_-_daft_punk_-_one_more_time_(HQ).mp3       Daft Punk/2001 - Discovery/
+  track07.mp3                                     01 - Daft Punk - One More Time.mp3
+  Aerodynamic (1).mp3                             02 - Daft Punk - Aerodynamic.mp3
+  queen radio gaga.mp3                            03 - Daft Punk - Digital Love.mp3
+                                                Various Artists/
+                                                  Queen - Radio Ga Ga.mp3
+```
+
+Songs are recognized by their sound as well as their names, and you confirm each match. Three songs from
+an album, or by an artist, earn a folder of their own; the rest go in `Various Artists`. Your original
+files are never changed: the library is a separate copy.
 
 ## Install
 
@@ -48,8 +62,7 @@ Files are identified in the background, and each one comes up for review as soon
 Enter to accept a match, or `r` to send it back for another try, with a hint if you have one. Quit at any
 time; the same command carries on where you left off. The keys are at the bottom of the screen, and `?` explains them.
 
-Each song is copied, tagged and filed as soon as you accept it, and `z` undoes that. A song moves to its
-artist's or album's own folder once there are enough songs for one.
+Each song is copied, tagged and filed as soon as you accept it, and `z` undoes that.
 
 Files that fail are tried again. If some still don't work, you get a clear notice at the end, and a list in
 `~/.music-sorter/failed.txt`. Run the same command again to retry them.
@@ -82,16 +95,10 @@ music-sort check --model gemma4:12b
 `check` shows how accurately and how fast the model reads a few messy names, so you can compare models.
 The last one you give is remembered. Use `--ai off` to do without.
 
-## If it is slow
-
-While it works, you see which service each file is waiting for, and at the end the average time spent on
-each. MusicBrainz allows one request per second, so a few seconds per file is normal.
-
 ## Where things are kept
 
-Settings, progress and caches are in `~/.music-sorter`. `cache.db` only saves repeated lookups, so you can
-delete it; `state.db` holds what you have reviewed. Files are recognized by their contents: exact copies
-are only identified and filed once, and moving or renaming a file doesn't lose your progress.
+Settings and progress are in `~/.music-sorter`. Files are recognized by their contents, so exact copies are
+only filed once, and moving or renaming a file doesn't lose your progress.
 
 ## Develop
 
