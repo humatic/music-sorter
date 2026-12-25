@@ -76,7 +76,7 @@ def filed(tmp_path, make_wav):
     return song, tmp_path / "lib" / "Various Artists" / "A - One.wav", db
 
 
-def test_verify_says_safe(tmp_path, filed, verify, capsys):
+def test_verified(tmp_path, filed, verify, capsys):
     song, _, _ = filed
     shutil.copy(song, tmp_path / "in" / "same.wav")  # a duplicate is in the library too
     (tmp_path / "in" / "cover.jpg").write_bytes(b"x")
@@ -84,7 +84,7 @@ def test_verify_says_safe(tmp_path, filed, verify, capsys):
     assert code == 0
     assert "Verified: 2 of 2" in listed and "NOT MUSIC" in listed
     out = capsys.readouterr().out
-    assert "SAFE: the original" in out and "1 .jpg" in out
+    assert "VERIFIED" in out and "NOT VERIFIED" not in out and "1 .jpg" in out
     # the folder may have been moved since
     (tmp_path / "in").rename(tmp_path / "elsewhere")
     assert verify(tmp_path / "elsewhere")[0] == 0
@@ -95,7 +95,7 @@ def test_verify_finds_what_is_wrong(tmp_path, filed, verify, make_wav):
 
     def expect(text):
         code, listed = verify()
-        assert code == 1 and "NOT SAFE" in listed
+        assert code == 1 and "NOT VERIFIED" in listed
         assert text in listed
 
     good = copy.read_bytes()
@@ -124,11 +124,11 @@ def test_verify_finds_what_is_wrong(tmp_path, filed, verify, make_wav):
 
 def test_verify_notices_a_library_inside_the_folder(tmp_path, filed, verify):
     code, listed = verify(tmp_path)
-    assert code == 1 and "THE LIBRARY ITSELF" in listed
+    assert code == 1 and "the library itself" in listed
     with pytest.raises(SystemExit):
         verify(tmp_path / "lib")
 
 
-def test_verify_nothing_is_not_safe(tmp_path, filed, verify):
+def test_nothing_is_not_verified(tmp_path, filed, verify):
     (tmp_path / "empty").mkdir()
     assert verify(tmp_path / "empty")[0] == 1

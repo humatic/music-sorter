@@ -30,11 +30,19 @@ music-sort check --key YOURKEY
 The key is saved as plain text in `~/.music-sorter/config.json`, so you only give it once. To keep it
 out of that file, set the `ACOUSTID_KEY` environment variable instead.
 
-Scan, review and build a library:
+Choose where your library goes. This is saved too, in the same file:
 
 ```bash
-music-sort run ~/Music -l ~/Sorted
+music-sort check -l ~/Music
 ```
+
+Then scan, review and build it from a folder of unsorted files, which must be outside the library:
+
+```bash
+music-sort run ~/Downloads/unsorted
+```
+
+To use another library for one run, add `-l FOLDER`. That doesn't change the default.
 
 Files are identified in the background, and each one comes up for review as soon as it is ready. Press
 Enter to accept a match, or `r` to send it back for another try, with a hint if you have one. Quit at any
@@ -46,14 +54,14 @@ artist's or album's own folder once there are enough songs for one.
 Files that fail are tried again. If some still don't work, you get a clear notice at the end, and a list in
 `~/.music-sorter/failed.txt`. Run the same command again to retry them.
 
-Before you delete or move the originals, check that everything arrived:
+To check that everything arrived:
 
 ```bash
-music-sort verify ~/Music -l ~/Sorted
+music-sort verify ~/Downloads/unsorted
 ```
 
 This compares the audio of every song with its copy in the library, byte for byte, and checks the tags. It
-says SAFE only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
+says VERIFIED only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
 
 See `music-sort --help` for the individual steps and options.
 

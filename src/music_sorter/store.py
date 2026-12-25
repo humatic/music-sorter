@@ -1,6 +1,6 @@
 """Everything kept between runs, in ~/.music-sorter:
 
-config.json   settings: key, contact and model
+config.json   settings: key, contact, model and default library
 state.db      progress for every library
 cache.db      fingerprints, lookups and cover art; safe to delete
 plan.txt      what the last build did, or was going to do

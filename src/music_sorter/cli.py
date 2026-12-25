@@ -6,7 +6,9 @@ music-sort - identify, review, tag and file a messy music collection.
     music-sort scan  PATH... -l LIBRARY       identify files (unattended)
     music-sort review -l LIBRARY              confirm matches; saves each one
     music-sort build  -l LIBRARY [--dry-run]  copy, tag and file
-    music-sort verify PATH... -l LIBRARY      check that every file is safely in the library
+    music-sort verify PATH... -l LIBRARY      check that every file is in the library
+
+To leave out -l, save a default library once:  music-sort check -l LIBRARY
 
 Your original files are only ever read. Everything is written to LIBRARY.
 Progress is saved after every file, so you can stop with Ctrl-C and rerun.
@@ -934,6 +936,9 @@ def add_files(session):
             p = Path(p).expanduser().resolve()
             if not p.exists():
                 raise Fatal(f"No such file or folder: {p}")
+            if p == db.lib or db.lib in p.parents:
+                where = "the library itself" if p == db.lib else f"in the library ({db.lib})"
+                raise Fatal(f"{p} is {where}.\nGive a folder outside it, or use another -l.")
             root = p if p.is_dir() else p.parent
             for f in [p] if p.is_file() else sorted(p.rglob("*")):
                 if db.lib in f.parents or f.name.startswith("._") or not f.is_file():
@@ -2053,7 +2058,7 @@ def check_copy(path, lib_path, meta):
 
 
 def verify_file(path, known):
-    """Why a file isn't safely in the library, or None if it is. `known` maps hashes to rows."""
+    """Why a file can't be verified, or None if it is. `known` maps hashes to rows."""
     try:
         rows = known.get(content_hash(path))
         if not rows:
@@ -2085,7 +2090,7 @@ def cmd_verify(db, args):
         if p == db.lib or db.lib in p.parents:
             raise Fatal(f"{p} is in the library itself. Give the folder with the originals.")
         if p in db.lib.parents:
-            problems.append((db.lib, "THE LIBRARY ITSELF is inside this folder"))
+            problems.append((db.lib, "this is the library itself, inside the folder you gave"))
         found = [p] if p.is_file() else []
         for folder, inside, names in os.walk(
             p, onerror=lambda e: problems.append((Path(e.filename), f"can't be read: {e.strerror}"))
@@ -2125,16 +2130,16 @@ def cmd_verify(db, args):
     good = sum(f not in bad for f in songs)
     path = store.home() / "verify.txt"
     lines = [f"Library: {db.lib}", f"Verified: {good} of {len(songs)} songs", ""]
-    lines += [f"NOT SAFE\t{f}\t{why}" for f, why in problems]
+    lines += [f"NOT VERIFIED\t{f}\t{why}" for f, why in problems]
     lines += [f"NOT MUSIC\t{f}" for f in others]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="replace")
 
-    safe_now = bool(songs) and not problems
+    verified = bool(songs) and not problems
     text = Text()
-    if safe_now:
-        text.append(f"Verified {good} of {good} songs: identical audio, and the right tags.")
+    if verified:
+        text.append(f"{good} of {good} songs are in the library: same audio, right tags.")
     else:
-        text.append(f"{good} of {len(songs)} songs are safely in the library.\n\n")
+        text.append(f"{good} of {len(songs)} songs are verified.\n\n")
         for f, why in problems[:15]:
             text.append(f"{f.name}\n").append(f"    {why}\n", "dim")
         if len(problems) > 15:
@@ -2145,13 +2150,12 @@ def cmd_verify(db, args):
         listed = ", ".join(f"{n} {kind}" for kind, n in kinds.most_common(6))
         text.append("\n\nNot music, so not in the library: ", "yellow")
         text.append(f"{files(len(others))} ({listed}).", "yellow")
-        text.append(" Keep any you still want.", "yellow")
     text.append(f"\n\nFull list: {path}", "dim")
-    title = "SAFE: the original songs can go" if safe_now else "NOT SAFE to delete the originals"
-    style = "bold green" if safe_now else "bold red"
+    title = "VERIFIED" if verified else "NOT VERIFIED"
+    style = "bold green" if verified else "bold red"
     say()
     console.print(Panel(text, title=title, border_style=style, padding=(1, 2)))
-    return 0 if safe_now else 1
+    return 0 if verified else 1
 
 
 # ---------------------------------------------------------------- setup check
@@ -2193,7 +2197,7 @@ def cmd_check(args):
 
     def row(name, ok, text):
         mark = Text("ok", style="green") if ok else Text("!!", style="red")
-        table.add_row(mark, name, Text(text))
+        table.add_row(mark, name, Text(text, overflow="fold"))
 
     def timed(call):
         start = time.monotonic()
@@ -2213,6 +2217,11 @@ def cmd_check(args):
             "Windows: download from https://acoustid.org/chromaprint and put fpcalc.exe\n"
             "         in a folder on your PATH",
         )
+        lib = args.library
+        if lib:
+            row("Library", True, lib + ("" if Path(lib).is_dir() else " (will be created)"))
+        else:
+            row("Library", True, "no default. To save one: music-sort check -l FOLDER")
         if args.key:
             query = {"client": args.key, "trackid": "9ff43b6a-4f16-427c-93c2-92307ca505e0"}
             url = "https://api.acoustid.org/v2/lookup?" + urllib.parse.urlencode(query)
@@ -2248,7 +2257,7 @@ def main():
     )
     ap.add_argument("command", choices=["check", "run", "scan", "review", "build", "verify"])
     ap.add_argument("paths", nargs="*", help="files or folders to scan or verify")
-    ap.add_argument("-l", "--library", help="where the organized library goes")
+    ap.add_argument("-l", "--library", help="library folder ('check' saves it as the default)")
     ap.add_argument("--key", help="AcoustID application key (remembered after first use)")
     ap.add_argument(
         "--contact", help="your email, sent to MusicBrainz as they request (remembered)"
@@ -2264,6 +2273,8 @@ def main():
     args = ap.parse_args()
     saved = store.load_config()
     given = {"key": args.key, "contact": args.contact, "model": args.model}
+    if args.command == "check" and args.library:  # elsewhere, -l is for that run only
+        given["library"] = str(Path(args.library).expanduser().resolve())
     if any(given.values()):
         saved.update({k: v for k, v in given.items() if v})
         store.save_config(saved)
@@ -2272,17 +2283,24 @@ def main():
     CONTACT = saved.get("contact") or CONTACT
     args.key = args.key or os.environ.get("ACOUSTID_KEY") or saved.get("key")
     args.model = args.model or saved.get("model")
+    default = not args.library and saved.get("library")
+    args.library = args.library or default
     if args.ai != "off" and args.command not in ("build", "verify"):
         choose_model(args.model)
     try:
         if args.command == "check":
             return cmd_check(args)
         if not args.library:
-            ap.error("please say where the library goes, with -l FOLDER")
+            ap.error(
+                "please say where the library goes, with -l FOLDER\n"
+                "To save a default, run: music-sort check -l FOLDER"
+            )
         if args.command in ("run", "scan", "verify") and not args.paths:
             ap.error("please give at least one file or folder")
         if args.command == "verify" and not Path(args.library).expanduser().is_dir():
             raise Fatal(f"No such library: {args.library}")
+        if default:
+            say(f"Library: {default}", "dim")
         db = DB(args.library)
         if args.command == "scan":
             return cmd_scan(db, args)

@@ -172,3 +172,30 @@ def test_duplicates_and_moved_files(monkeypatch, tmp_path, make_wav, online, pre
     run(monkeypatch, *scan)
     assert renamed in [r[0] for r in db.rows("approved")]
     assert first not in [r[0] for r in db.rows("approved", "pending")]
+
+
+def test_default_library(monkeypatch, tmp_path, make_wav, online, capsys):
+    song = make_wav(tmp_path / "in" / "Daft Punk - One More Time.wav")
+    lib, other = tmp_path / "lib", tmp_path / "other"
+    with pytest.raises(SystemExit):
+        run(monkeypatch, "scan", song.parent, "--ai", "off")
+    assert "music-sort check -l FOLDER" in capsys.readouterr().err
+
+    # it is saved as a full path, whatever folder it was given from
+    monkeypatch.chdir(tmp_path)
+    run(monkeypatch, "check", "-l", "lib", "--ai", "off")
+    assert cli.store.load_config()["library"] == str(lib)
+    assert not lib.exists()
+    monkeypatch.chdir("/")
+
+    # -l is for one run only
+    run(monkeypatch, "scan", song.parent, "-l", other, "--ai", "off")
+    assert not lib.exists() and cli.store.load_config()["library"] == str(lib)
+    run(monkeypatch, "scan", song.parent, "--ai", "off")
+    assert [r[0] for r in cli.DB(lib).rows("pending")] == [song]
+
+
+def test_input_inside_the_library(monkeypatch, tmp_path, make_wav):
+    song = make_wav(tmp_path / "lib" / "unsorted" / "a.wav")
+    with pytest.raises(SystemExit, match="is in the library"):
+        run(monkeypatch, "scan", song.parent, "-l", tmp_path / "lib", "--ai", "off")
