@@ -48,14 +48,6 @@ def test_plan_layout_numbers_discs_only_when_there_are_several():
     assert plan[2] == Path("Daft Punk/2001 - Discovery/2-02 - Daft Punk - Song 2.mp3")
 
 
-def test_db_keeps_state(tmp_path, make_wav):
-    song = make_wav(tmp_path / "in" / "a.wav")
-    db = cli.DB(tmp_path / "lib")
-    db.put(song, song.stat(), "pending", {"n": 1})
-    db.save(song, "approved", {"n": 2})
-    assert cli.DB(tmp_path / "lib").rows("approved") == [(song, "approved", {"n": 2}, None, None)]
-
-
 def test_write_tags_id3(tmp_path, make_wav):
     song = make_wav(tmp_path / "a.wav")
     cli.write_tags(song, meta("One More Time", track=1), b"\xff\xd8\xff")

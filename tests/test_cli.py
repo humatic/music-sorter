@@ -33,7 +33,7 @@ def match(**changes):
 @pytest.fixture
 def online(monkeypatch):
     """Stand-ins for the online lookups."""
-    monkeypatch.setattr(cli, "by_sound", lambda path, key: ([match()], 1))
+    monkeypatch.setattr(cli, "by_sound", lambda path, key, digest: ([match()], 1))
     monkeypatch.setattr(cli, "by_text", lambda artist, title, limit=10: [])
     monkeypatch.setattr(
         cli, "enrich", lambda c, *a: cli.manual_meta(c["artist"], c["title"], "Discovery", "2001")
@@ -73,7 +73,7 @@ def test_review_starts_before_identifying_ends(monkeypatch, tmp_path, make_wav, 
         make_wav(tmp_path / "in" / f"{n} - One More Time.wav")
     reviewed = threading.Event()
 
-    def by_sound(path, key):
+    def by_sound(path, key, digest):
         if path.name.startswith("2"):
             assert reviewed.wait(10), "the first file was not offered while the second one ran"
         return [match()], 1
@@ -121,10 +121,34 @@ def test_network_failures_stop_the_run(monkeypatch, tmp_path, make_wav):
     for n in range(8):
         make_wav(tmp_path / "in" / f"Song {n}.wav")
 
-    def by_sound(path, key):
+    def by_sound(path, key, digest):
         raise cli.NetError("down")
 
     monkeypatch.setattr(cli, "by_sound", by_sound)
     with pytest.raises(SystemExit) as e:
         run(monkeypatch, "scan", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off")
     assert "Five network failures" in str(e.value)
+
+
+def test_duplicates_and_moved_files(monkeypatch, tmp_path, make_wav, online):
+    """Copies are identified and filed once; a renamed file keeps its review."""
+    songs, lib = tmp_path / "in", tmp_path / "lib"
+    first = make_wav(songs / "a.wav", same=True)
+    make_wav(songs / "b.wav", same=True)
+    scan = ("scan", songs, "-l", lib, "--ai", "off")
+    run(monkeypatch, *scan)
+    db = cli.DB(lib)
+    assert len(db.rows("pending")) == len(db.rows("duplicate")) == 1
+
+    answers(monkeypatch, "", "y")
+    run(monkeypatch, "review", "-l", lib, "--ai", "off")
+    run(monkeypatch, "build", "-l", lib, "--no-art")
+    assert len(list(lib.rglob("*.wav"))) == 1
+
+    for f in list(songs.iterdir()):
+        f.unlink()
+    renamed = make_wav(songs / "renamed.wav", same=True)
+    monkeypatch.setattr(cli, "identify", None)  # must not be needed
+    run(monkeypatch, *scan)
+    assert renamed in [r[0] for r in db.rows("approved")]
+    assert first not in [r[0] for r in db.rows("approved", "pending")]

@@ -22,10 +22,8 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
-import threading
 import time
 import unicodedata
 import urllib.error
@@ -44,14 +42,15 @@ from rich.progress import track
 from rich.table import Table
 from rich.text import Text
 
+from music_sorter import store
 from music_sorter.jobs import Fatal, Gate, Jobs, NetError, console, doing, notices
+from music_sorter.store import DB, Cache, content_hash
 
 # ---------------------------------------------------------------- settings
 ALBUM_MIN = 3  # songs needed from one album before it gets its own folder
 ARTIST_MIN = 3  # songs needed by one artist before they get their own folder
 SHORTLIST = 5  # matches shown at a time
 OLLAMA = os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
-CONFIG = Path.home() / ".music_sorter.json"
 AGENT = "music_sorter/1.0 ( {} )"  # MusicBrainz asks for a contact address
 VA_ID = "89ad4ac3-39f7-470e-963a-56509c546377"
 VA = "Various Artists"
@@ -83,6 +82,7 @@ SERVICES = {
     "coverartarchive.org": "Cover Art Archive",
 }
 _gates = {}
+_ui = {"jobs": None, "prompt": None, "cache": None}
 CONTACT = "no contact given"
 
 
@@ -119,7 +119,11 @@ def http(url, data=None, timeout=20, gap=0.0, tries=4, alone=False):
 def mb(path, **params):
     params["fmt"] = "json"
     url = f"https://musicbrainz.org/ws/2/{path}?{urllib.parse.urlencode(params)}"
-    return json.loads(http(url, gap=1.1))  # MusicBrainz allows 1 request/second
+    cache = _ui["cache"]
+    known = cache.get(url, days=30)
+    if known is None:
+        known = cache.put(url, http(url, gap=1.1))  # MusicBrainz allows 1 request/second
+    return json.loads(known)
 
 
 # ---------------------------------------------------------------- text helpers
@@ -434,9 +438,13 @@ def credit(ac):
     return "".join(a.get("name", "") + (a.get("joinphrase") or "") for a in ac or [])
 
 
-def by_sound(path, key):
+def by_sound(path, key, digest):
     """AcoustID lookup. Returns (candidates, duration)."""
-    fp, dur = fingerprint(path)
+    cache = _ui["cache"]
+    known = cache.get("fingerprint:" + digest)
+    fp, dur = json.loads(known) if known else fingerprint(path)
+    if fp and not known:
+        cache.put("fingerprint:" + digest, json.dumps([fp, dur]))
     if not fp or not key:
         return [], dur
     data = urllib.parse.urlencode(
@@ -448,7 +456,9 @@ def by_sound(path, key):
             "format": "json",
         }
     ).encode()
-    d = json.loads(http("https://api.acoustid.org/v2/lookup", data, gap=0.4))
+    known = cache.get("acoustid:" + digest, days=30)
+    raw = known or http("https://api.acoustid.org/v2/lookup", data, gap=0.4)
+    d = json.loads(raw)
     if d.get("status") != "ok":
         err = d.get("error", {})
         if err.get("code") == 4:
@@ -457,6 +467,8 @@ def by_sound(path, key):
                 "https://acoustid.org/new-application"
             )
         raise NetError("AcoustID: " + str(err.get("message", "unknown error")))
+    if not known:
+        cache.put("acoustid:" + digest, raw)
     out = {}
     for res in d.get("results", []):
         for r in res.get("recordings") or []:
@@ -548,9 +560,6 @@ def rank(cands, hints, length, stem, rejected=()):
 
 
 # ---------------------------------------------------------------- full details for a match
-_releases = {}
-
-
 def release_score(r, album_hint, in_use):
     rg = r.get("release-group") or {}
     second = set(rg.get("secondary-types") or [])
@@ -602,11 +611,7 @@ def enrich(c, album_hint="", in_use=(), fallback_genre=""):
             return (-release_score(r, album_hint, in_use), r.get("date") or "9999", r["id"])
 
         rid = min(releases, key=key)["id"]
-        if rid not in _releases:
-            _releases[rid] = mb(
-                "release/" + rid, inc="recordings+artist-credits+release-groups+genres"
-            )
-        r = _releases[rid]
+        r = mb("release/" + rid, inc="recordings+artist-credits+release-groups+genres")
         rg, rac = r.get("release-group") or {}, r.get("artist-credit") or []
         aa = (rac[0].get("artist") or {}) if rac else {}
         m.update(
@@ -671,100 +676,22 @@ def manual_meta(artist, title, album="", year="", genre=""):
     return m
 
 
-# ---------------------------------------------------------------- saved state
-class DB:
-    """Progress, saved after every file. Shared by the workers, one at a time."""
-
-    def __init__(self, library):
-        self.lib = Path(library).expanduser().resolve()
-        self.dir = self.lib / ".music_sorter"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.RLock()
-        self.releases = None
-        self.c = sqlite3.connect(str(self.dir / "state.db"), check_same_thread=False)
-        self.c.execute(
-            "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INT, "
-            "mtime REAL, status TEXT, data TEXT, lib_path TEXT, built TEXT)"
-        )
-
-    def _run(self, sql, *values):
-        with self.lock:
-            rows = self.c.execute(sql, values).fetchall()
-            self.c.commit()
-        return rows
-
-    def get(self, path):
-        rows = self._run("SELECT size, mtime, status FROM files WHERE path=?", str(path))
-        return rows[0] if rows else None
-
-    def load(self, path):
-        return json.loads(self._run("SELECT data FROM files WHERE path=?", str(path))[0][0])
-
-    def put(self, path, st, status, data):
-        self._run(
-            "INSERT INTO files(path,size,mtime,status,data) VALUES(?,?,?,?,?) "
-            "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, "
-            "status=excluded.status, data=excluded.data",
-            str(path),
-            st.st_size,
-            st.st_mtime,
-            status,
-            json.dumps(data),
-        )
-        self._note_release(data)
-
-    def save(self, path, status, data):
-        self._run(
-            "UPDATE files SET status=?, data=? WHERE path=?", status, json.dumps(data), str(path)
-        )
-        self._note_release(data)
-
-    def placed(self, path, lib_path, built):
-        self._run(
-            "UPDATE files SET lib_path=?, built=? WHERE path=?", str(lib_path), built, str(path)
-        )
-
-    def rows(self, *status):
-        marks = ",".join("?" * len(status))
-        found = self._run(
-            f"SELECT path,status,data,lib_path,built FROM files WHERE status IN ({marks}) "
-            "ORDER BY path",
-            *status,
-        )
-        return [(Path(p), s, json.loads(d), lib, b) for p, s, d, lib, b in found]
-
-    def _note_release(self, data):
-        release = (data.get("meta") or {}).get("mb_release")
-        if release:
-            with self.lock:
-                self.releases_in_use()
-                self.releases.add(release)
-
-    def releases_in_use(self):
-        with self.lock:
-            if self.releases is None:
-                found = [d.get("meta") or {} for _, _, d, _, _ in self.rows("pending", "approved")]
-                self.releases = {m["mb_release"] for m in found if m.get("mb_release")}
-            return set(self.releases)
-
-
 # ---------------------------------------------------------------- step 1: scan
 WORKERS = 4  # files in progress at once; they mostly wait for different services
-_ui = {"jobs": None, "prompt": None}
 
 
 def say(text="", style=None):
     console.print(text, style=style, markup=False, soft_wrap=True)
 
 
-def identify(path, root, args, retry=None):
+def identify(path, root, args, digest, retry=None):
     """Everything we can find out about a file. `retry` is the result the user sent back."""
     note = (retry or {}).get("note", "")
     rejected = (retry or {}).get("rejected", [])
     tags = read_file(path)
     names = make_hints(path, root, tags)
     hints = ai_hints(path, tags, note) + names
-    cands, dur = by_sound(path, args.key)
+    cands, dur = by_sound(path, args.key, digest)
     length = tags["length"] or dur
     ranked = rank(cands, hints, length, path.stem, rejected)
     if retry or not (ranked and ranked[0]["strong"]):
@@ -805,13 +732,25 @@ def start_jobs(db, args):
 
     def work(item):
         path, root, st, retry = item
+        digest = None
         try:
-            data = identify(path, root, args, retry)
+            with doing("File", "reading its contents"):
+                digest = content_hash(path)
+            if not retry:
+                known, other = db.claim(digest, path)
+                if known == "duplicate":
+                    db.put(path, st, digest, "duplicate", {"of": str(other)})
+                    return None, "duplicate"
+                if known == "moved":
+                    status, data = db.move(other, path, st, root)
+                    if not args.rescan:
+                        return (path, is_strong(data)) if status == "pending" else None, "moved"
+            data = identify(path, root, args, digest, retry)
             if data["cands"]:
                 data["meta"] = enrich(
                     data["cands"][0], album_hint(data), db.releases_in_use(), data["tags"]["genre"]
                 )
-            db.put(path, st, "pending", data)
+            db.put(path, st, digest, "pending", data)
             offline[0] = 0
             if not data["cands"]:
                 return (path, False), "no match"
@@ -822,7 +761,7 @@ def start_jobs(db, args):
             if retry:  # keep what we had
                 db.save(path, "pending", {**retry, "problem": str(e)})
             else:
-                db.put(path, st, "error", {"error": str(e)})
+                db.put(path, st, digest, "error", {"error": str(e)})
             if offline[0] >= 5:
                 raise Fatal(
                     "Five network failures in a row, so I stopped. Check your connection "
@@ -866,6 +805,8 @@ def add_files(db, args, jobs):
     for f, root in dict(todo).items():
         st, old = f.stat(), db.get(f)
         same = old and old[0] == st.st_size and abs(old[1] - st.st_mtime) < 2
+        if same and old[2] == "duplicate":
+            same = Path(db.load(f)["of"]).exists()  # else this is now the only copy
         if same and (old[2] == "queued" or (old[2] != "error" and not args.rescan)):
             continue
         fresh.append((f, root, st))
@@ -1206,7 +1147,10 @@ def review(db, args, jobs):
 def cmd_review(db, args, scan=False):
     jobs = start_jobs(db, args)
     fresh = add_files(db, args, jobs) if scan else set()
-    waiting = [(p, is_strong(d)) for p, _, d, _, _ in db.rows("pending") if p not in fresh]
+    pending = [r for r in db.rows("pending") if r[0] not in fresh]
+    waiting = [(p, is_strong(d)) for p, _, d, _, _ in pending if p.exists()]
+    if len(waiting) < len(pending):
+        say(f"{len(pending) - len(waiting)} files to review are no longer there.", "yellow")
     with jobs.lock:
         jobs.ready.extend(entry for entry in waiting if entry not in jobs.ready)
     review(db, args, jobs)
@@ -1277,26 +1221,23 @@ def plan_layout(items, album_min, artist_min):
 
 
 # ---------------------------------------------------------------- writing tags
-_art = {}
-
-
 def cover(m):
-    rid = m.get("mb_release")
-    if not rid:
-        return None
-    if rid not in _art:
-        _art[rid] = None
-        for kind, i in (("release", rid), ("release-group", m.get("mb_group"))):
+    cache = _ui["cache"]
+    for kind, i in (("release", m.get("mb_release")), ("release-group", m.get("mb_group"))):
+        if not i:
+            continue
+        url = f"https://coverartarchive.org/{kind}/{i}/front-500"
+        img = cache.get(url)
+        if img is None:
             try:
-                img = (
-                    http(f"https://coverartarchive.org/{kind}/{i}/front-500", tries=2) if i else b""
-                )
-                if img[:3] == b"\xff\xd8\xff" or img[:4] == b"\x89PNG":
-                    _art[rid] = img
-                    break
-            except NetError:
-                pass
-    return _art[rid]
+                img = http(url, tries=2)
+            except NetError as e:
+                img = b"" if "HTTP 404" in str(e) else None  # there is none, or we can't tell
+            if img is not None:
+                cache.put(url, img)
+        if img and (img[:3] == b"\xff\xd8\xff" or img[:4] == b"\x89PNG"):
+            return img
+    return None
 
 
 def fields(m):
@@ -1520,11 +1461,16 @@ def cmd_build(db, args):
     if not rows:
         say("\nNothing approved yet.")
         return
+    hashes = db.hashes()
+    originals = {hashes[r[0]]: r for r in rows if hashes[r[0]]}
+    for p, s, _, lib, built in db.rows("duplicate"):  # stand in for the file they equal
+        if hashes[p] in originals:
+            rows.append((p, s, originals[hashes[p]][2], lib, built))
     # One copy per song: whatever is already in the library, else the best quality.
     groups = collections.defaultdict(list)
     for r in rows:
         m = r[2]["meta"]
-        groups[m.get("mb_recording") or str(r[0])].append(r)
+        groups[m.get("mb_recording") or hashes[r[0]] or str(r[0])].append(r)
     chosen, dupes = [], []
     for g in groups.values():
         g.sort(key=lambda r: (bool(r[3]), quality(r[0], r[2])), reverse=True)
@@ -1574,10 +1520,11 @@ def cmd_build(db, args):
         f"{k.upper()}\t{old if k == 'move' else p}\t->\t{dest}" for k, p, d, old, dest, _ in jobs
     ]
     lines += [f"DUPLICATE\t{a}\tsame song as\t{b}" for a, b in dupes]
-    (db.dir / "plan.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    plan = store.home() / "plan.txt"
+    plan.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if dupes:
         say(f"{len(dupes)} duplicates left out (use --keep-duplicates to include them).")
-    say(f"Full list: {db.dir / 'plan.txt'}")
+    say(f"Full list: {plan}")
     if args.dry_run or not jobs:
         return
     need = sum(p.stat().st_size for k, p, *_ in jobs if k == "copy" and p.exists())
@@ -1587,7 +1534,7 @@ def cmd_build(db, args):
         say("Nothing changed.")
         return
 
-    tmp = db.dir / "tmp"
+    tmp = db.lib / ".music-sorter-tmp"  # on the same disk, so that moves are instant
     tmp.mkdir(exist_ok=True)
     # Clear every file that is changing place out of the way first, so swaps can't collide.
     ready = []
@@ -1621,7 +1568,7 @@ def cmd_build(db, args):
             if kind == "copy" and part.exists():
                 part.unlink()
     for folder in sorted((f for f in db.lib.rglob("*") if f.is_dir()), key=lambda f: -len(f.parts)):
-        if db.dir not in (folder, *folder.parents) and not any(folder.iterdir()):
+        if not any(folder.iterdir()):
             folder.rmdir()
     say(f"\nDone: {done} songs filed in {db.lib}. Originals untouched.")
     if failed:
@@ -1736,16 +1683,12 @@ def main():
     ap.add_argument("--no-art", action="store_true", help="don't download cover art")
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     args = ap.parse_args()
-    try:
-        saved = json.loads(CONFIG.read_text())
-    except (OSError, ValueError):
-        saved = {}
-    given = {
-        k: v for k, v in (("key", args.key), ("contact", args.contact), ("model", args.model)) if v
-    }
-    if given:
-        saved.update(given)
-        CONFIG.write_text(json.dumps(saved))
+    saved = store.load_config()
+    given = {"key": args.key, "contact": args.contact, "model": args.model}
+    if any(given.values()):
+        saved.update({k: v for k, v in given.items() if v})
+        store.save_config(saved)
+    _ui["cache"] = Cache(fresh=args.rescan)
     global CONTACT
     CONTACT = saved.get("contact") or CONTACT
     args.key = args.key or os.environ.get("ACOUSTID_KEY") or saved.get("key")

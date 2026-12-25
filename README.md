@@ -27,8 +27,8 @@ your setup:
 music-sort check --key YOURKEY
 ```
 
-The key is saved as plain text in `~/.music_sorter.json`, so you only give it once. To keep it out of
-that file, set the `ACOUSTID_KEY` environment variable instead.
+The key is saved as plain text in `~/.music-sorter/config.json`, so you only give it once. To keep it
+out of that file, set the `ACOUSTID_KEY` environment variable instead.
 
 Scan, review and build a library:
 
@@ -60,6 +60,12 @@ The last one you give is remembered. Use `--ai off` to do without.
 
 While it works, you see which service each file is waiting for, and at the end the average time spent on
 each. MusicBrainz allows one request per second, so a few seconds per file is normal.
+
+## Where things are kept
+
+Settings, progress and caches are in `~/.music-sorter`. `cache.db` only saves repeated lookups, so you can
+delete it; `state.db` holds what you have reviewed. Files are recognized by their contents: exact copies
+are only identified and filed once, and moving or renaming a file doesn't lose your progress.
 
 ## Develop
 
