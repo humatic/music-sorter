@@ -35,6 +35,43 @@ def test_text(ui):
     assert ui.text("Title", "Halo") is None
 
 
+LEFT, RIGHT, HOME, END, DELETE = "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x1b[3~"
+
+
+@pytest.mark.parametrize(
+    "keys, result",
+    [
+        (LEFT * 3 + "X", "One More XDay"),
+        (LEFT * 3 + "\x7f", "One MoreDay"),
+        (LEFT * 99 + "X" + RIGHT + "Y", "XOYne More Day"),
+        (LEFT + RIGHT * 99 + "s", "One More Days"),
+        (HOME + DELETE + "D" + END + "!" + DELETE, "Dne More Day!"),
+        (HOME + "\x7fX", "XOne More Day"),
+        ("\x1b[1;5D" * 2 + "X", "One XMore Day"),  # Ctrl
+        ("\x1b[1;3D" * 2 + "X" + "\x1b[1;3C" + "Y", "One XMoreY Day"),  # Alt
+        ("\x1bb" + "X" + "\x1bb\x1bf" + "Y", "One More XDayY"),  # Option on a Mac
+        (LEFT * 3 + "\x15New", "New"),
+    ],
+)
+def test_moving_in_the_text(ui, keys, result):
+    ui.type(keys + "\r")
+    assert ui.text("Title", "One More Day") == result
+
+
+def test_long_text_follows_the_cursor(ui, monkeypatch):
+    monkeypatch.setattr(type(screen.console), "width", 40)
+    value = "".join(chr(ord("a") + n % 26) for n in range(100))
+    seen = []
+    monkeypatch.setattr(ui, "key", lambda: seen.append(ui.message) or keys.pop(0))
+    keys = [*["left"] * 100, *["right"] * 100, "enter"]
+    assert ui.text("Title", value) == value
+    for n, line in enumerate(seen):
+        at = 100 - n if n <= 100 else n - 100
+        (cursor,) = [s for s in line.spans if "reverse" in str(s.style)]
+        assert line.plain[cursor.start : cursor.end] == (value + " ")[at]
+        assert len(line) <= 36
+
+
 def test_ctrl_c_works_while_waiting(ui):
     ui.type("\x03")
     with pytest.raises(KeyboardInterrupt):

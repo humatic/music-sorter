@@ -2,6 +2,7 @@
 
 import collections
 import contextlib
+import re
 import threading
 import time
 
@@ -21,11 +22,22 @@ NAMES = {
     Keys.ControlJ: "enter",
     Keys.Up: "up",
     Keys.Down: "down",
+    Keys.Left: "left",
+    Keys.Right: "right",
+    Keys.Home: "home",
+    Keys.ControlA: "home",
+    Keys.End: "end",
+    Keys.ControlE: "end",
+    Keys.ControlLeft: "word left",
+    Keys.ControlRight: "word right",
+    Keys.Delete: "delete",
     Keys.Escape: "escape",
     Keys.ControlH: "backspace",
     Keys.ControlU: "clear",
     Keys.ControlZ: "z",
 }
+# Alt (Option on a Mac) and a key arrive together, as Escape and that key
+ALT = {Keys.Left: "word left", "b": "word left", Keys.Right: "word right", "f": "word right"}
 
 
 def key_lines(keys, width):
@@ -105,10 +117,16 @@ class Screen:
     def _read(self):
         """Collect what was typed. Returns whether there was anything."""
         pressed = self.input.read_keys()
-        for press in pressed:
+        for n, press in enumerate(pressed):
+            before = pressed[n - 1].key if n else None
+            after = pressed[n + 1].key if n + 1 < len(pressed) else None
+            if press.key == Keys.Escape and after in ALT:
+                continue
             if press.key in (Keys.ControlC, Keys.ControlD) or self.input.closed:
                 raise KeyboardInterrupt
-            if press.key == Keys.BracketedPaste:
+            if before == Keys.Escape and press.key in ALT:
+                self.typed.append(ALT[press.key])
+            elif press.key == Keys.BracketedPaste:
                 self.typed.extend(c for c in press.data if c.isprintable())
             elif press.key in NAMES:
                 self.typed.append(NAMES[press.key])
@@ -140,13 +158,18 @@ class Screen:
 
     def text(self, question, value=""):
         """Ask for a line of text. Returns None if the user presses Escape."""
-        keys, self.keys = self.keys, [("Enter", "done"), ("Esc", "cancel"), ("Ctrl-U", "clear")]
+        keys = self.keys
+        self.keys = [("Enter", "done"), ("Esc", "cancel"), ("←→", "move"), ("Ctrl-U", "clear")]
+        at, start = len(value), 0  # where the cursor is, and the first letter in view
         try:
             while True:
-                # Keep the end in view when it's too long to fit
+                # Keep the cursor in view when it's too long to fit
                 room = max(10, console.width - len(question) - 8)
+                start = max(min(start, at), at - room)
                 line = Text(f"{question}: ", style="bold", no_wrap=True)
-                line.append(value[-room:], style="not bold").append(" ", style="reverse")
+                line.append(value[start:at], style="not bold")
+                line.append(value[at : at + 1] or " ", style="not bold reverse")
+                line.append(value[at + 1 : start + room + 1], style="not bold")
                 self.message = line
                 self.live.refresh()
                 key = self.key()
@@ -155,11 +178,25 @@ class Screen:
                 if key == "escape":
                     return None
                 if key == "backspace":
-                    value = value[:-1]
+                    value, at = value[: max(0, at - 1)] + value[at:], max(0, at - 1)
+                elif key == "delete":
+                    value = value[:at] + value[at + 1 :]
                 elif key == "clear":
-                    value = ""
+                    value, at = "", 0
+                elif key == "left":
+                    at = max(0, at - 1)
+                elif key == "right":
+                    at = min(len(value), at + 1)
+                elif key == "home":
+                    at = 0
+                elif key == "end":
+                    at = len(value)
+                elif key == "word left":
+                    at = re.search(r"\w*\W*$", value[:at]).start()
+                elif key == "word right":
+                    at += re.match(r"\W*\w*", value[at:]).end()
                 elif len(key) == 1:
-                    value += key
+                    value, at = value[:at] + key + value[at:], at + 1
         finally:
             self.keys = keys
             self.say()
