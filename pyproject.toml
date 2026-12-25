@@ -3,6 +3,8 @@ name = "music-sorter"
 dynamic = ["version"]
 description = "Identify, review, tag and file a messy music collection."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{name = "Robert Taylor", email = "robert@humaticlabs.com"}]
 requires-python = ">=3.9"
 dependencies = [
