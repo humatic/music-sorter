@@ -27,6 +27,7 @@ def server(monkeypatch):
     def urlopen(req, timeout):
         with lock:
             server.calls.append(req.full_url)
+            server.agent = req.get_header("User-agent")
             server.at_once += 1
             server.most = max(server.most, server.at_once)
         try:
@@ -175,3 +176,14 @@ def test_a_long_outage_stops_the_run_until_tried_again(server, run, monkeypatch,
     code, db = run("run")
     assert code == 0
     assert len(db.rows("approved")) == 8
+
+
+def test_contact(server, monkeypatch, tmp_path):
+    """The project page is sent, unless the user gives something else."""
+    http(URL)
+    assert "( https://github.com/humatic/music-sorter )" in server.agent
+    argv = ["music-sort", "check", "--ai", "off", "--contact", "me@example.com"]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    http(URL)
+    assert "( me@example.com )" in server.agent

@@ -103,7 +103,7 @@ SERVICES = {
 }
 _gates = {}
 _ui = {"cache": None}
-CONTACT = "no contact given"
+CONTACT = "https://github.com/humatic/music-sorter"  # unless the user gives another
 
 
 def http(url, data=None, timeout=20, gap=0.0, tries=None, alone=False):
@@ -2334,7 +2334,9 @@ def main():
     ap.add_argument("-l", "--library", help="library folder ('check' saves it as the default)")
     ap.add_argument("--key", help="AcoustID application key (remembered after first use)")
     ap.add_argument(
-        "--contact", help="your email, sent to MusicBrainz as they request (remembered)"
+        "--contact",
+        help="web or email address sent to the online services, instead of the project page "
+        "(remembered)",
     )
     ap.add_argument("--model", help="Ollama model to use (remembered)")
     ap.add_argument("--ai", choices=["auto", "off"], default="auto")
