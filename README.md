@@ -1,5 +1,7 @@
 # music-sorter
 
+[![Check](https://github.com/humatic/music-sorter/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/humatic/music-sorter/actions/workflows/check.yml)
+
 Turn a folder of badly named music files into a tidy, tagged library.
 
 ```
