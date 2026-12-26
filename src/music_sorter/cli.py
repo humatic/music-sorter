@@ -22,7 +22,6 @@ import base64
 import collections
 import concurrent.futures
 import difflib
-import functools
 import importlib.metadata
 import itertools
 import json
@@ -170,7 +169,6 @@ def mb(path, **params):
 
 
 # ---------------------------------------------------------------- text helpers
-@functools.lru_cache(maxsize=50_000)
 def norm(s):
     s = unicodedata.normalize("NFKD", s or "").lower().replace("&", " and ")
     s = "".join(c for c in s if not unicodedata.combining(c))
@@ -636,11 +634,11 @@ def same_song(a, b):
     """Compare two (title, note, seconds) by the same artist: the same song and version?"""
     (title, note, length), (title2, note2, length2) = a, b
     return (
-        bool(length and length2)
-        and abs(length - length2) <= 7
-        and versions(f"{title} {note}") == versions(f"{title2} {note2}")
+        sim(title, title2) >= 0.9
         and numbers_in(title) == numbers_in(title2)
-        and sim(title, title2) >= 0.9
+        and versions(f"{title} {note}") == versions(f"{title2} {note2}")
+        and bool(length and length2)
+        and abs(length - length2) <= 7
     )
 
 
@@ -1655,8 +1653,8 @@ ALBUM_HELP = [
     (
         "What you see",
         [
-            ("", "An album that misses some songs, and songs in your library that may be them."),
-            ("", "Ticked: the song's old tags, or its old folder, name this album."),
+            ("", "An album in your library that misses some songs, and songs that may be them."),
+            ("", "Ticked: the song's old tags, or its old folder, point to this album."),
             ("", "Not ticked: only the title, artist and length fit."),
         ],
     ),
@@ -1682,53 +1680,35 @@ def cmd_albums(db, args):
     session = Session(db, args, identify=False)
     session.save()  # anything accepted earlier that isn't in the library yet
     session.finish()
-    session.moved = missed = 0
-    try:
-        while True:
-            found, missed = find_albums(db, args)
-            if not found or args.dry_run:
-                break
-            before = session.moved
-            review_albums(session, found)
-            session.finish()
-            args.rescan = False  # what was just declined isn't offered again
-            if session.moved == before or session.unsaved:
-                break  # else look again: every move changes what the other albums miss
-    except KeyboardInterrupt:
-        session.finish()
-        say("Stopped. The rest will be offered again next time.")
+    with Progress(console=console, transient=True) as progress:
+        task = progress.add_task("Comparing albums")
+        found, missed = albums.find(
+            db, args, lambda n, total: progress.update(task, completed=n, total=total or 1)
+        )
     if missed:
         say(f"{missed} albums could not be looked up. Run this again to try them.", "yellow")
+    if not found:
+        say("Found no songs that seem to belong to another album.")
+        return 1 if missed else 0
     if args.dry_run:
         for album in found:
             say(f"\n{album.title}: {album.have} of {album.total} songs", "bold")
             for s in album.strays:
-                now = "" if s.meta["title"] == s.song.meta["title"] else f"  ({s.song.name})"
-                say(f"  {'likely  ' if s.likely else 'possible'}  {s.meta['title']}{now}")
+                say(f"  {'likely  ' if s.likely else 'possible'}  {s.meta['title']}")
                 say(f"            now in {s.now}; {s.why}", "dim")
-        if not found:
-            say("Found no songs that seem to belong to another album.")
-    else:
-        say(f"Songs moved to their album: {session.moved}")
-    say(f"Why songs outside an album folder were offered or not: {store.home() / 'albums.txt'}")
+        return 0
+    try:
+        review_albums(session, found)
+    except KeyboardInterrupt:
+        say("Stopped. The rest will be offered again next time.")
+    session.finish()
+    say(f"Songs moved to their album: {session.moved}")
     return report_failures(db) if session.unsaved else 1 if missed else 0
-
-
-def find_albums(db, args):
-    with Progress(console=console, transient=True) as progress:
-        task = progress.add_task("Comparing albums")
-        found, missed, report = albums.find(
-            db, args, lambda n, total: progress.update(task, completed=n, total=total or 1)
-        )
-    path = store.home() / "albums.txt"
-    path.write_text("\n".join([f"Library: {db.lib}", "", *report]), encoding="utf-8")
-    return found, missed
 
 
 def review_albums(session, found):
     """Go through the albums. Counts the songs that move in session.moved."""
-    moves, at = [], 0
-    session.history.clear()  # undo goes back within these albums
+    session.moved, moves, at = 0, [], 0
 
     def progress():
         text = Text(f"Album {min(at + 1, len(found))} of {len(found)}")
@@ -1783,7 +1763,7 @@ def review_album(session, screen, album):
             table.add_column(name, ratio=1, no_wrap=True, overflow="ellipsis")
         table.add_column("Why", width=15, no_wrap=True)
         screen.keys = ALBUM_KEYS
-        fits = max(1, screen.room() - 7)
+        fits = max(1, screen.room() - 6)
         first = max(0, min(at - fits // 2, len(album.strays) - fits))
         for n, s in enumerate(album.strays[first : first + fits], first):
             disc = f"{s.meta['disc']}-" if s.meta["discs"] > 1 else ""
@@ -1796,9 +1776,6 @@ def review_album(session, screen, album):
                 style="reverse" if n == at else "",
             )
         have = f"You have {album.have} of {album.total} songs. These may belong here too:"
-        least = session.args.album_min
-        if len(album.songs) < least:
-            have += f"\nIt gets a folder once it has {least} songs."
         body = Group(Text(album.title, style="bold"), Text(have), table)
         screen.show("Your turn", body, ALBUM_KEYS)
         key = screen.key()

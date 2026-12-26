@@ -10,14 +10,14 @@ ARTIST = [{"name": "Ann", "artist": {"id": "ann", "name": "Ann"}}]
 TITLES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
 
 
-def release(name, titles, kind=(), pre="r"):
+def release(name, titles, kind=(), prefix="r"):
     tracks = [
         {
             "id": f"{name}-t{n}",
             "position": n,
             "title": title,
             "length": 1000,
-            "recording": {"id": f"{pre}-{title}", "title": title, "artist-credit": ARTIST},
+            "recording": {"id": f"{prefix}-{title}", "title": title, "artist-credit": ARTIST},
         }
         for n, title in enumerate(titles, 1)
     ]
@@ -49,10 +49,8 @@ def lookups(monkeypatch):
     def mb(path, **params):
         asked.append(path)
         kind, _, i = path.partition("/")
-        if kind == "release" and i:
+        if kind == "release":
             return RELEASES[i]
-        if kind == "release" and not i:
-            return {"releases": list(RELEASES.values())}
         found = {}
         for r in RELEASES.values():
             for t in r["media"][0]["tracks"]:
@@ -179,9 +177,9 @@ def test_undo_puts_songs_back(add, run, library, lookups, press, monkeypatch):
     found = albums.find
 
     def two(*args):  # a second album to look at, so that there is a moment to undo
-        result, *rest = found(*args)
-        twice.append(albums.Album("x", RELEASES["Hits"], []))
-        return [*result, *twice], *rest
+        result, missed = found(*args)
+        twice.append(albums.Album("x", RELEASES["Hits"], 1, 2, "Ann", []))
+        return [*result, *twice], missed
 
     monkeypatch.setattr(albums, "find", two)
     monkeypatch.setattr(cli, "review_album", spy)
@@ -208,7 +206,7 @@ def find(add, **more):
         album_min=3, artist_min=3, keep_duplicates=False, no_art=True, rescan=False, **more
     )
     cli.apply_plan(add.db, args, cli.plan_library(add.db, args))
-    found, missed, add.report = albums.find(add.db, args)
+    found, missed = albums.find(add.db, args)
     assert not missed
     return {(s.meta["title"], a.release["id"]): s.why for a in found for s in a.strays}
 
@@ -218,58 +216,7 @@ def test_what_is_offered(add, lookups):
         add("First", title, "First")
     add("elsewhere", "Echo", "Hits", old_album="First")
     add("elsewhere", "Foxtrot", "Hits", old_album="Hits")  # it is where it was
-    assert find(add) == {("Echo", "First"): albums.ALBUM}
-    report = "\n".join(add.report)
-    assert "OFFERED for Ann - First (2001): same old album" in report
-    assert "not offered for Ann - First (2001): it is on the album that its old tags name" in report
-
-
-def test_an_album_without_a_folder(add, lookups):
-    """Two are on it now, too few for a folder. The others may complete it."""
-    add("x", "Alpha", "First")
-    add("x", "Bravo", "First")
-    assert find(add) == {}
-    add("y", "Echo", "Hits")
-    assert find(add) == {("Echo", "First"): albums.FITS}
-
-
-def test_it_looks_again_after_a_move(add, run, library, lookups, press, monkeypatch):
-    """Echo leaves Hits, which is then too small for a folder. Foxtrot can go home as well."""
-    for title in TITLES[:4]:
-        add("First", title, "First")
-    add("First", "Echo", "Hits")
-    add("y", "Foxtrot", "Hits")
-    add("y", "Zulu", "Hits")
-    find, rounds = albums.find, iter([["enter"], [" ", "enter"], []])
-
-    def with_keys(*args):
-        press(*next(rounds))
-        return find(*args)
-
-    monkeypatch.setattr(albums, "find", with_keys)
-    assert run() == 0
-    first = [name for name in library() if "2001 - First" in name]
-    assert len(first) == 6
-
-
-def test_an_album_that_none_of_its_songs_matched(add, lookups, monkeypatch):
-    for n, title in enumerate(TITLES[:3]):
-        monkeypatch.setitem(RELEASES, f"Single {n}", release(f"Single {n}", [title], pre="s"))
-        add("x", title, f"Single {n}", old_album="First")
-    assert find(add) == {(title, "First"): albums.ALBUM for title in TITLES[:3]}
-
-
-def test_matched_to_a_remix(add, lookups, monkeypatch):
-    """The old tags say that it's the song itself."""
-    mix = "Echo (Bird Shake mix)"
-    monkeypatch.setitem(RELEASES, "Remixes", release("Remixes", [mix], pre="m"))
-    for title in TITLES[:4]:
-        add("First", title, "First")
-    path = add("First", mix, "Remixes", old_album="First")
-    assert find(add) == {}
-    data = add.db.load(path)
-    add.db.save(path, "approved", {**data, "tags": {**data["tags"], "title": "Echo"}})
-    assert find(add) == {("Echo", "First"): albums.ALBUM}
+    assert find(add) == {("Echo", "First"): albums.TAGS}
 
 
 def test_a_real_greatest_hits_stays_together(add, lookups):
@@ -307,3 +254,22 @@ def test_the_same_song_on_two_albums(add, library, monkeypatch):
     add("loose", "Alpha", "Single")
     find(add)
     assert len(library()) == 6
+
+
+def test_a_remix_stays_where_it_is(add, lookups, monkeypatch):
+    """Even if the album misses the song itself, and the old tags and folder name that album."""
+    mix = "Echo (Bird Shake mix)"
+    monkeypatch.setitem(RELEASES, "Remixes", release("Remixes", [mix], prefix="m"))
+    for title in TITLES[:4]:
+        add("First", title, "First")
+    path = add("First", mix, "Remixes", old_album="First")
+    data = add.db.load(path)
+    add.db.save(path, "approved", {**data, "tags": {**data["tags"], "title": "Echo"}})
+    assert find(add) == {}
+
+
+def test_albums_without_a_folder_are_left_alone(add, lookups):
+    add("x", "Alpha", "First")
+    add("x", "Bravo", "First")
+    add("y", "Echo", "Hits")
+    assert find(add) == {}

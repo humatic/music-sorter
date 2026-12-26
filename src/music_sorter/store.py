@@ -7,7 +7,6 @@ plan.txt      the plan that the last --dry-run showed
     failed.txt    what failed in the last run, if anything did
     errors.log    details of unexpected errors
     verify.txt    what the last verify found
-    albums.txt    why each song outside an album folder is offered to one, or not
 """
 
 import hashlib

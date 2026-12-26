@@ -92,13 +92,12 @@ another artist's folder or in `Various Artists`. Once your library is filled, lo
 music-sort albums
 ```
 
-It shows the albums that miss some songs, including those that would get enough songs for a folder, with the songs elsewhere in your library that seem to belong to
+It shows the albums that miss some songs, with the songs elsewhere in your library that seem to belong to
 them. Those that were in the same folder or had the album in their tags before are ticked. Press Enter to
 move the ticked songs, or `x` to leave them all. As always, `z` undoes it.
 
 This uses the songs that you have already accepted, and the track lists saved while scanning, so there is no
-need to scan again. Add `--dry-run` to only list what it finds. If you miss a song
-there, `~/.music-sorter/albums.txt` says why it wasn't offered. Songs that you leave where they are aren't
+need to scan again. Add `--dry-run` to only list what it finds. Songs that you leave where they are aren't
 offered again, unless you add `--rescan`.
 
 ## Other commands
