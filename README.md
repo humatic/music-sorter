@@ -83,6 +83,25 @@ This compares the audio of every song with its copy in the library, byte for byt
 says VERIFIED only if every song passes, and lists anything that isn't in the library, such as songs you skipped.
 To review a skipped song again, use `music-sort run FILE --rescan`.
 
+## Songs that got separated from their album
+
+A song is often on several releases, so one from your copy of an album may end up on a greatest hits, in
+another artist's folder or in `Various Artists`. Once your library is filled, look for such songs with:
+
+```bash
+music-sort albums
+```
+
+It shows the albums that miss some songs, with the songs elsewhere in your library that seem to belong to
+them. Those that were in the same folder or had the album in their tags before are ticked. Press Enter to
+move the ticked songs, or `x` to leave them all. As always, `z` undoes it.
+
+This uses the songs that you have already accepted, and the track lists saved while scanning, so there is no
+need to scan again. Add `--dry-run` to only list what it finds. Songs that you leave where they are aren't
+offered again, unless you add `--rescan`.
+
+## Other commands
+
 `run` does two steps at once. To do them apart, use `music-sort scan` to identify files unattended, such as
 overnight, and `music-sort review` to go through them later.
 
