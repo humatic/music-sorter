@@ -13,6 +13,7 @@ from music_sorter.jobs import Fatal, NetError
 TAGS = "in its old tags"
 FOLDER = "same old folder"
 FITS = "seems to fit"
+NAMES = ("album", "albumartist", "albumartist_main", "va", "album_date")
 
 
 @dataclass
@@ -37,6 +38,7 @@ class Album:
     total: int
     main: str
     strays: list = field(default_factory=list)
+    names: dict = field(default_factory=dict)  # as the songs that are there have it
 
     @property
     def title(self):
@@ -117,6 +119,7 @@ def find(db, args, step=lambda done, total: None):
         tracks = [t for medium in release.get("media") or [] for t in medium.get("tracks") or []]
         empty = [t for t in tracks if not any(is_track(t, r[2], release) for r in rows)]
         album = Album(group, release, len(tracks) - len(empty), len(tracks), m["main"])
+        album.names = {k: m[k] for k in NAMES if k in m}
         found.append(album)
         score = cli.release_score({**release, "status": release.get("status")}, "", ())
         for track in empty:
@@ -136,6 +139,7 @@ def find(db, args, step=lambda done, total: None):
         path, _, d, lib_path, _ = r
         meta = {**cli.drop_album(d["meta"]), **cli.album_fields(album.release, track["id"])}
         meta["mb_recording"] = track["recording"]["id"]
+        meta.update(album.names)
         now = Path(lib_path).parent
         now = now.relative_to(db.lib) if db.lib in now.parents else now
         album.strays.append(Stray(path, d, now, why, track, meta))

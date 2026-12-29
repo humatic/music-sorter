@@ -60,11 +60,32 @@ music-sort run ~/Downloads/unsorted
 
 To use another library for one run, add `-l FOLDER`. That doesn't change the default.
 
-Files are identified in the background, and each one comes up for review as soon as it is ready. Press
+Files are identified in the background, and come up for review as soon as they are ready. Press
 Enter to accept a match, or `r` to send it back for another try, with a hint if you have one. Quit at any
 time; the same command carries on where you left off. The keys are at the bottom of the screen, and `?` explains them.
 
 Each song is copied, tagged and filed as soon as you accept it, and `z` undoes that.
+
+## Your own tags and folders
+
+Songs that were in one folder, under one album, are compared with MusicBrainz together and offered as one
+list. The release that explains most of them is used for all, so an album stays on one edition, and a song
+that is better known from a greatest hits stays where you had it. An album that MusicBrainz doesn't have is
+kept as it is.
+
+Every tag is then decided by itself:
+
+- **Missing** ones are filled in. The same goes for cover art.
+- **Likely errors** are fixed, such as `Led Zepplin`, if the sound or the rest of the album agrees.
+- **Clearly different** titles, artists and albums are kept, and marked with a `?` for you to look at. Press
+  `t` to use the names from MusicBrainz instead, or `a` for the name of the album.
+- **Genres** are replaced if people on MusicBrainz voted for something else. Yours is kept if it is a fair
+  description, such as Rock for alternative rock, or if there are hardly any votes.
+
+The list shows what changes for each song. Songs with a `?` come up by themselves after you accept the rest;
+press Space to accept them with the others.
+
+An album comes up for review when all its songs are identified. Other songs do so one by one.
 
 Services such as MusicBrainz are often too busy to answer a request. It is then tried again after a while,
 as the other files carry on. If nothing gets through at all, everything waits, for up to 30 seconds at a

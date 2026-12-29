@@ -51,6 +51,8 @@ def lookups(monkeypatch):
         kind, _, i = path.partition("/")
         if kind == "release":
             return RELEASES[i]
+        if kind == "artist":
+            return {"genres": []}
         found = {}
         for r in RELEASES.values():
             for t in r["media"][0]["tracks"]:

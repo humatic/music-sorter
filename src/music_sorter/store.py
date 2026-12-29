@@ -159,6 +159,12 @@ class DB(Database):
         sql = "SELECT data FROM files WHERE library=? AND path=?"
         return json.loads(self.run(sql, self.name, str(path))[0][0])
 
+    def found(self, path):
+        """The status and data of a file, or None if we don't know it."""
+        sql = "SELECT status,data FROM files WHERE library=? AND path=?"
+        rows = self.run(sql, self.name, str(path))
+        return (rows[0][0], json.loads(rows[0][1])) if rows else None
+
     def put(self, path, st, digest, status, data):
         self.run(
             "INSERT INTO files(library,path,hash,size,mtime,status,data) VALUES(?,?,?,?,?,?,?) "

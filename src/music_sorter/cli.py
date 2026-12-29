@@ -31,6 +31,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -50,7 +51,7 @@ from rich.progress import Progress
 from rich.table import Table
 from rich.text import Text
 
-from music_sorter import albums, store
+from music_sorter import albums, folders, store
 from music_sorter.audio import audio_hash
 from music_sorter.jobs import (
     BACKOFF,
@@ -169,12 +170,18 @@ def mb(path, **params):
 
 
 # ---------------------------------------------------------------- text helpers
-def norm(s):
+def plain(s, guests=True):
+    """Only the letters and digits, to compare names by. Without `guests`, no "feat. X"."""
     s = unicodedata.normalize("NFKD", s or "").lower().replace("&", " and ")
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = re.sub(r"[\(\[]?\b(feat|ft|featuring)\b\.?.*?([\)\]]|$)", " ", s)
+    if not guests:
+        s = re.sub(r"[\(\[]?\b(feat|ft|featuring)\b\.?.*?([\)\]]|$)", " ", s)
     s = re.sub(r"['\u2019`]", "", s)
     return " ".join(re.sub(r"[^\w]+|_", " ", s).split())
+
+
+def norm(s):
+    return plain(s, guests=False)
 
 
 def sim(a, b):
@@ -220,21 +227,43 @@ def good(v):
 
 
 # ---------------------------------------------------------------- reading files
+TAG_KEYS = {
+    "title": ("title", "TIT2", "Title"),
+    "artist": ("artist", "TPE1", "Author", "Artist"),
+    "album": ("album", "TALB", "WM/AlbumTitle", "Album"),
+    "genre": ("genre", "TCON", "WM/Genre", "Genre"),
+    "albumartist": ("albumartist", "album artist", "TPE2", "WM/AlbumArtist"),
+    "date": ("date", "year", "TDRC", "WM/Year"),
+    "track": ("tracknumber", "track", "TRCK", "WM/TrackNumber"),
+    "tracks": ("tracktotal", "totaltracks"),
+    "disc": ("discnumber", "disc", "TPOS", "WM/PartOfSet"),
+    "discs": ("disctotal", "totaldiscs"),
+    "compilation": ("compilation", "TCMP", "WM/IsCompilation"),
+    "isrc": ("isrc", "TSRC", "WM/ISRC"),
+    "mb_recording": ("musicbrainz_trackid", "MusicBrainz/Track Id"),
+    "mb_release": (
+        "musicbrainz_albumid",
+        "TXXX:MusicBrainz Album Id",
+        "MusicBrainz/Album Id",
+    ),
+}
+MB_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
 def read_file(path):
     """Existing tags plus basic audio facts, whatever the format."""
-    out = {"title": "", "artist": "", "album": "", "genre": "", "length": 0, "bitrate": 0}
+    out = {**dict.fromkeys(TAG_KEYS, ""), "length": 0, "bitrate": 0}
     f = mutagen.File(path, easy=True)
     if f is None:
         raise ValueError("not a readable audio file")
     out["length"] = getattr(f.info, "length", 0) or 0
     out["bitrate"] = getattr(f.info, "bitrate", 0) or 0
-    keys = {
-        "title": ("title", "TIT2", "Title"),
-        "artist": ("artist", "TPE1", "Author", "Artist"),
-        "album": ("album", "TALB", "WM/AlbumTitle", "Album"),
-        "genre": ("genre", "TCON", "WM/Genre", "Genre"),
-    }
-    return {**out, **first_tags(f, keys)}
+    out.update(first_tags(f, TAG_KEYS))
+    if isinstance(f, mp4.MP4):  # the simple view of these tags leaves it out
+        out["compilation"] = "1" if (mutagen.File(path).tags or {}).get("cpil") else ""
+    for k in ("mb_recording", "mb_release"):
+        out[k] = out[k].lower() if MB_ID.fullmatch(out[k].lower()) else ""
+    return out
 
 
 def first_tags(f, keys):
@@ -294,6 +323,46 @@ def split_name(stem):
     return list(dict.fromkeys(out))
 
 
+DISC_DIR = re.compile(r"^(cd|dis[ck])\s*[-_]?\s*(\d+)\b.*$", re.I)
+SHARED_DIR = re.compile(r"^(va|various.*|compilations?|soundtracks?)$", re.I)
+
+
+def without_year(name):
+    return re.sub(r"^[\(\[]?(19|20)\d\d[\)\]]?\s*[-.]?\s*(?=\S)", "", name)
+
+
+def folder_names(path, root):
+    """The (artist, album) that the folders within `root` name, and whether that is clear."""
+    try:
+        inside = path.parent.relative_to(root).parts
+    except ValueError:
+        inside = ()
+    inside = [d for d in inside if not DISC_DIR.match(d)]
+    dirs = [d for d in inside if not GENERIC_DIR.match(d)]
+    if not dirs:
+        return "", "", False
+    if len(inside) >= 2 and dirs[-1] == inside[-1] and SHARED_DIR.match(inside[-2]):
+        return "", without_year(dirs[-1]), True
+    if len(dirs) >= 2:
+        return dirs[-2], without_year(dirs[-1]), True
+    return dirs[0], "", False
+
+
+def guessed_names(path, root):
+    """The (artist, album) if the user started at an artist's folder, or at an album.
+
+    These may be used to search with, so never the names of folders above someone's home."""
+    folder = path.parent.parent if DISC_DIR.match(path.parent.name) else path.parent
+    if root not in (folder, folder.parent):
+        return "", ""
+    if folder.parent in (Path.home(), *Path.home().parents):
+        return "", ""
+    names = folder.parent.name, folder.name
+    if not all(names) or any(GENERIC_DIR.match(n) for n in names):
+        return "", ""
+    return names[0], without_year(names[1])
+
+
 def make_hints(path, root, tags):
     hints = []
 
@@ -302,15 +371,11 @@ def make_hints(path, root, tags):
         if title and (artist, title) not in [(h["artist"], h["title"]) for h in hints]:
             hints.append({"artist": artist, "title": title, "album": album, "src": src})
 
-    try:
-        dirs = [d for d in path.parent.relative_to(root).parts if not GENERIC_DIR.match(d)]
-    except ValueError:
-        dirs = []
-    d_artist = dirs[-2] if len(dirs) >= 2 else (dirs[-1] if dirs else "")
-    d_album = (
-        re.sub(r"^[\(\[]?(19|20)\d\d[\)\]]?\s*[-.]?\s*", "", dirs[-1]) if len(dirs) >= 2 else ""
-    )
+    d_artist, d_album, sure = folder_names(path, root)
+    above, below = ("", "") if sure else guessed_names(path, root)
     album = good(tags["album"]) or d_album
+    if not (folders.file_number(path)[1] or (album and folders.same_title(album, below))):
+        above = ""  # nothing says that this is a folder with an album
     if tags["title"]:
         add(tags["artist"], tags["title"], album, "tags")
         if not good(tags["artist"]) and d_artist:
@@ -323,6 +388,10 @@ def make_hints(path, root, tags):
                 add(good(tags["artist"]) or d_artist, t, album, "file name+folder")
             else:
                 add("", t, album, "file name")
+            if above and below and not good(tags["artist"]):
+                add(above, t, album or below, "folders above")
+    if above and below and not good(tags["artist"]):
+        add(above, tags["title"], album or below, "folders above")
     return hints
 
 
@@ -545,19 +614,31 @@ def by_text(artist, title, limit=10):
     query = f"recording:({escape(title)})"
     query += f" AND artist:({escape(artist)})" if artist else ""
     d = mb("recording", query=query, limit=limit)
-    return [
-        {
-            "id": r["id"],
-            "title": r["title"],
-            "artist": credit(r.get("artist-credit")),
-            "length": (r.get("length") or 0) / 1000,
-            "note": r.get("disambiguation") or "",
-            "fp": None,
-            "sources": 0,
-            "acoustid": "",
-        }
-        for r in d.get("recordings", [])
-    ]
+    return [as_candidate(r) for r in d.get("recordings", [])]
+
+
+def by_id(i):
+    """The recording that a file's own tags name. Nothing if MusicBrainz doesn't have it."""
+    try:
+        r = mb("recording/" + i, inc="artist-credits")
+    except NetError as e:
+        if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+            return []
+        raise
+    return [as_candidate(r)]
+
+
+def as_candidate(r):
+    return {
+        "id": r["id"],
+        "title": r["title"],
+        "artist": credit(r.get("artist-credit")),
+        "length": (r.get("length") or 0) / 1000,
+        "note": r.get("disambiguation") or "",
+        "fp": None,
+        "sources": 0,
+        "acoustid": "",
+    }
 
 
 def fit(h, c):
@@ -611,18 +692,31 @@ def rank(cands, hints, length, stem, rejected=()):
 
 
 # ---------------------------------------------------------------- full details for a match
+def short_title(title):
+    return re.sub(r"[\(\[].*?[\)\]]|\b(cd|dis[ck])\s*\d+\b", " ", title or "", flags=re.I)
+
+
 def same_album(a, b):
     """Compare album titles, without "(Deluxe Edition)" and the like."""
-
-    def short(title):
-        return re.sub(r"[\(\[].*?[\)\]]|\b(cd|dis[ck])\s*\d+\b", " ", title or "", flags=re.I)
-
-    pairs = ((a, b), (short(a), short(b)))
+    pairs = ((a, b), (short_title(a), short_title(b)))
     return any(sim(x, y) > 0.85 and numbers_in(x) == numbers_in(y) for x, y in pairs)
 
 
+NUMBERS = "one two three four five six seven eight nine ten".split()
+ROMAN = "i ii iii iv v vi vii viii ix x".split()
+
+
 def numbers_in(title):
-    return re.findall(r"\d+", norm(title))
+    """All the numbers, so that "II" is 2, and is not taken for a misspelled "III"."""
+    out, words = [], norm(title).split()
+    for n, word in enumerate(words):
+        if re.search(r"\d", word):
+            out += [int(d) for d in re.findall(r"\d+", word)]
+        elif word in NUMBERS:
+            out.append(NUMBERS.index(word) + 1)
+        elif n and word in ROMAN and (len(word) > 1 or n == len(words) - 1):
+            out.append(ROMAN.index(word) + 1)
+    return out
 
 
 def is_on(release, album):
@@ -721,19 +815,29 @@ def album_fields(r, track=""):
     return m
 
 
-def enrich(c, album_hint="", in_use=(), fallback_genre=""):
-    """Turn a candidate into the full set of tags."""
-    if c.get("manual"):
-        return dict(c["manual"])
-    rec, releases = recording(c["id"])
-    if album_hint and not any(is_on(r, album_hint) for r in releases):
-        # An album and a greatest hits often have separate recordings of the same song
-        other = recording_on(rec, album_hint)
-        if other:
-            rec, releases = recording(other)
+def genre_votes(recording, release, artist_id):
+    """What people call this music on MusicBrainz: [[name, votes]] for the album, the artist
+    and the song, the most telling one first. Songs on their own rarely get many votes."""
+
+    def votes(genres):
+        return [[g["name"], g.get("count", 0)] for g in genres or []]
+
+    release = release or {}
+    group = release.get("release-group") or {}
+    album = votes(group.get("genres") or release.get("genres"))
+    artist = []
+    if artist_id and max((n for _, n in album), default=0) < folders.GENRE_VOTES:
+        artist = votes(mb("artist/" + artist_id, inc="genres").get("genres"))
+    song = votes(recording.get("genres"))
+    various = any(a["artist"]["id"] == VA_ID for a in release.get("artist-credit") or [])
+    return [artist, song, album] if various else [album, artist, song]
+
+
+def recording_fields(rec, c):
+    """The tags about a song itself."""
     ac = rec.get("artist-credit") or []
     first = (ac[0].get("artist") or {}) if ac else {}
-    m = {
+    return {
         "title": rec["title"],
         "artist": credit(ac) or c["artist"],
         "artists": [a["name"] for a in ac],
@@ -745,7 +849,18 @@ def enrich(c, album_hint="", in_use=(), fallback_genre=""):
         "acoustid": c.get("acoustid", ""),
         "originaldate": rec.get("first-release-date") or "",
     }
-    genres = rec.get("genres") or []
+
+
+def enrich(c, album_hint="", in_use=()):
+    """Everything that MusicBrainz says about a candidate, as tags, plus the votes on its genre.
+    What your own tags say is weighed against this later (see folders.py)."""
+    rec, releases = recording(c["id"])
+    if album_hint and not any(is_on(r, album_hint) for r in releases):
+        # An album and a greatest hits often have separate recordings of the same song
+        other = recording_on(rec, album_hint)
+        if other:
+            rec, releases = recording(other)
+    m, r = recording_fields(rec, c), None
     if releases:
 
         def key(r):
@@ -753,12 +868,9 @@ def enrich(c, album_hint="", in_use=(), fallback_genre=""):
 
         rid = min(releases, key=key)["id"]
         r = release_details(rid)
-        rg = r.get("release-group") or {}
         m.update(album_fields(r, rec["id"]))
         m["originaldate"] = m["originaldate"] or m["album_date"]
-        genres = genres or rg.get("genres") or r.get("genres") or []
-    top = sorted(genres, key=lambda g: -g.get("count", 0))[:1]
-    m["genre"] = top[0]["name"].title() if top else good(fallback_genre)
+    m["votes"] = genre_votes(rec, r, m["main_id"])
     return m
 
 
@@ -795,34 +907,33 @@ def manual_meta(artist, title, album="", year="", genre=""):
     return m
 
 
+def numbers(text):
+    """The numbers in "3/12" or "3"."""
+    found = re.match(r"\s*(\d+)(?:\s*/\s*(\d+))?", str(text or ""))
+    return [int(n) if n and int(n) else None for n in found.groups()] if found else [None] * 2
+
+
+def year_in(text):
+    found = re.search(r"\d{4}", text or "")
+    return found.group() if found else ""
+
+
+def is_various(name):
+    return norm(name) in (norm(VA), "various", "va")
+
+
 def tag_meta(path):
     """What a file's own tags say, in the same form as a match."""
+    return own_meta(read_file(path))
 
-    def numbers(text):  # "3/12" or "3"
-        found = re.match(r"\s*(\d+)(?:\s*/\s*(\d+))?", text or "")
-        return [int(n) if n and int(n) else None for n in found.groups()] if found else [None] * 2
 
-    basic = read_file(path)
-    f = mutagen.File(path, easy=True)
-    keys = {
-        "albumartist": ("albumartist", "album artist", "TPE2", "WM/AlbumArtist"),
-        "date": ("date", "year", "TDRC", "WM/Year"),
-        "track": ("tracknumber", "track", "TRCK", "WM/TrackNumber"),
-        "tracks": ("tracktotal", "totaltracks"),
-        "disc": ("discnumber", "disc", "TPOS", "WM/PartOfSet"),
-        "discs": ("disctotal", "totaldiscs"),
-        "compilation": ("compilation", "TCMP", "WM/IsCompilation"),
-    }
-    more = first_tags(f, keys)
-    if isinstance(f, mp4.MP4):  # the simple view of these tags leaves it out
-        more["compilation"] = "1" if (mutagen.File(path).tags or {}).get("cpil") else ""
-    artist, title, album, genre = (good(basic[k]) for k in ("artist", "title", "album", "genre"))
-    year = re.search(r"\d{4}", more.get("date", ""))
-    m = manual_meta(artist, title, album, year.group() if year else "", genre)
+def own_meta(tags):
+    artist, title, album, genre = (good(tags.get(k)) for k in ("artist", "title", "album", "genre"))
+    m = manual_meta(artist, title, album, year_in(tags.get("date")), genre)
     if album:
-        compilation = more.get("compilation", "").lower() in ("1", "true", "yes")
-        by = more.get("albumartist", "")
-        various = norm(by) in (norm(VA), "various", "va")
+        compilation = (tags.get("compilation") or "").lower() in ("1", "true", "yes")
+        by = tags.get("albumartist") or ""
+        various = is_various(by)
         by = by if various else good(by) or (VA if compilation else artist)
         m.update(albumartist=by, albumartist_main=by)
         if various or by == VA:
@@ -830,8 +941,8 @@ def tag_meta(path):
         else:
             m["main"] = by
         for one, all_of in (("track", "tracks"), ("disc", "discs")):
-            n, total = numbers(more.get(one))
-            m[one], m[all_of] = n, total or numbers(more.get(all_of))[0]
+            n, total = numbers(tags.get(one))
+            m[one], m[all_of] = n, total or numbers(tags.get(all_of))[0]
     return m
 
 
@@ -852,6 +963,9 @@ def identify(path, root, args, digest, retry=None):
     hints = ai_hints(path, tags, note) + names
     cands, dur = by_sound(path, args.key, digest)
     length = tags["length"] or dur
+    known = tags.get("mb_recording")
+    if known and known not in {c["id"] for c in cands}:
+        cands = cands + by_id(known)
     ranked = rank(cands, hints, length, path.stem, rejected)
     if retry or not (ranked and ranked[0]["strong"]):
         searched = set()
@@ -878,13 +992,25 @@ def identify(path, root, args, digest, retry=None):
 
 
 def album_hint(data):
-    return next((h["album"] for h in data["hints"] if h["album"]), "")
+    """The album you had it under. The AI's guess only counts if nothing else names one."""
+    named = [h for h in data["hints"] if h["album"]]
+    return next((h["album"] for h in sorted(named, key=lambda h: h["src"] == "AI")), "")
 
 
 def is_strong(data):
-    return bool(data["cands"] and data["cands"][0]["strong"])
+    """Whether everything agrees, and none of your names had to give way or be kept against it."""
+    return bool(data["cands"] and data["cands"][0]["strong"] and not data.get("conflicts"))
 
 
+Entry = collections.namedtuple("Entry", "path strong unit")  # waiting to be reviewed
+
+
+def entry_for(path, data):
+    return Entry(path, is_strong(data), (data.get("unit") or {}).get("id"))
+
+
+KNOWN = {"known": True}  # in place of a retry: it is identified already, only not decided about
+HOLD, AGAIN = "hold", "again"
 RETRIES = 1  # more rounds of tries for a file after a network problem, once the others are done
 
 
@@ -897,6 +1023,10 @@ class Session:
         self.history = []  # decisions, for undo
         self.cancelled = set()  # tickets of files that were sent back, but then undone
         self.unsaved = {}  # path -> why it couldn't be saved; not tried again until asked
+        self.group_lock, self.unit_lock = threading.RLock(), threading.Lock()
+        self.units = {}  # folder -> its albums
+        self.open = set()  # files that are still to be identified
+        self.held = {}  # album -> {path: ticket}: identified, waiting for the rest of the album
         self.saver = Saver()
         self.jobs = Jobs(self.work, WORKERS, self.counts)
         if not identify:
@@ -930,66 +1060,197 @@ class Session:
         yield f"{failed} failed" if failed else "", "bold red"
 
     # ------------------------------------------------------------ identifying
+    def start(self, fresh=()):
+        """Queue [(path, root, st)], and what an earlier run didn't get to decide about."""
+        new = {f for f, _, _ in fresh}
+        undecided = [
+            (p, Path(d.get("root", p.parent)), p.stat(), KNOWN)
+            for p, _, d, _, _ in self.db.rows("pending")
+            if p not in new and not d.get("settled") and p.exists()
+        ]
+        with self.group_lock:  # before the first one starts, so that nobody jumps to conclusions
+            self.open.update(new, (p for p, *_ in undecided))
+        for item in [*undecided, *fresh]:
+            self.add(*item)
+
     def add(self, path, root, st, retry=None, tries=0, first=False):
+        with self.group_lock:
+            self.open.add(path)
         self.jobs.add((path, root, st, retry, tries), path.name, first)
 
     def send_back(self, path, d):
         self.add(path, Path(d["root"]), path.stat(), d, first=True)
 
     def work(self, item):
-        """Identify a file and save the result. Runs on the workers."""
+        """Identify a file, and decide about its tags as soon as the rest of its album is there
+        too. Runs on the workers."""
+        path, root, *_ = item
+        try:
+            entry, outcome = self._identify(item)
+        except BaseException:
+            with self.group_lock:
+                self.open.discard(path)
+            raise
+        if entry is AGAIN:
+            return None, None
+        self._arrived(path, root, ((item[3] or {}).get("ticket")) if entry is HOLD else None, entry)
+        return None if entry is HOLD else entry, outcome
+
+    def _identify(self, item):
+        """Find out what a file is, and save that. Returns HOLD if its tags can be decided about,
+        AGAIN if it goes back in the queue, or else what to review, and the outcome."""
         path, root, st, retry, tries = item
         db, digest = self.db, None
         ticket = (retry or {}).get("ticket")
         if ticket and ticket in self.cancelled:
             return None, None
+        known_data = None
         try:
-            with doing("File", "reading its contents"):
-                digest = content_hash(path)
-            if not retry:
-                known, other = db.claim(digest, path)
-                if known == "duplicate":
-                    db.put(path, st, digest, "duplicate", {"of": str(other)})
-                    return None, "duplicate"
-                if known == "moved":
-                    status, data = db.move(other, path, st, root)
-                    if not self.args.rescan:
-                        return (path, is_strong(data)) if status == "pending" else None, "moved"
-            data = identify(path, root, self.args, digest, retry)
+            if retry is KNOWN:
+                status, known_data = db.found(path) or ("", None)
+                if status != "pending":
+                    return None, None
+                data = {**known_data, "tags": read_file(path)}  # an earlier version read less
+                data.pop("meta", None)
+                digest = db.hashes().get(path)
+            else:
+                with doing("File", "reading its contents"):
+                    digest = content_hash(path)
+                if not retry:
+                    known, other = db.claim(digest, path)
+                    if known == "duplicate":
+                        db.put(path, st, digest, "duplicate", {"of": str(other)})
+                        return None, "duplicate"
+                    if known == "moved":
+                        status, data = db.move(other, path, st, root)
+                        if not self.args.rescan:
+                            if status == "pending" and not data.get("settled"):
+                                return HOLD, None
+                            return entry_for(path, data) if status == "pending" else None, "moved"
+                data = identify(path, root, self.args, digest, retry)
             if data["cands"]:
-                data["meta"] = enrich(
-                    data["cands"][0], album_hint(data), db.releases_in_use(), data["tags"]["genre"]
-                )
+                data["meta"] = enrich(data["cands"][0], album_hint(data), db.releases_in_use())
             self.offline = 0
             with db.lock:
                 if ticket and ticket in self.cancelled:
                     return None, None
                 db.put(path, st, digest, "pending", data)
-            if not data["cands"]:
-                return (path, False), "no match"
-            strong = is_strong(data)
-            return (path, strong), "strong" if strong else "to check"
+            return HOLD, None
         except Fatal:
-            db.put(path, st, digest, *self._failed(retry, root, "stopped before it was done"))
-            if retry:
-                self.jobs.ready.append((path, False))
+            if known_data is None:
+                db.put(path, st, digest, *self._failed(retry, root, "stopped before it was done"))
+                if retry:
+                    self.jobs.ready.append(Entry(path, False, None))
             raise
         except Exception as e:
             online = isinstance(e, NetError)
             self.offline = self.offline + 1 if online else 0
+            why = explain(e)
             with db.lock:
                 if ticket and ticket in self.cancelled:
                     return None, None
-                db.put(path, st, digest, *self._failed(retry, root, explain(e)))
+                if known_data is None:
+                    db.put(path, st, digest, *self._failed(retry, root, why))
             if self.offline >= 5:
                 self.offline = 0
-                if retry:
-                    self.jobs.ready.append((path, False))
+                if retry and known_data is None:
+                    self.jobs.ready.append(Entry(path, False, None))
                 raise Fatal(f"five network problems in a row. The last one: {e}")
             if online and tries < RETRIES:
                 self.add(path, root, st, retry, tries + 1)
-                return None, None
-            return (path, False) if retry else None, "failed"
+                return AGAIN, None
+            return Entry(path, False, None) if retry else None, "failed"
+
+    # ------------------------------------------------------------ albums
+    def _unit_of(self, path, root):
+        """The songs that this one seems to be on an album with, if any."""
+        home = folders.home_of(path)
+        with self.unit_lock:
+            if home not in self.units:
+                with doing("Folder", "reading its tags"):
+                    self.units[home] = folders.group(self._tags_in(home), home, root)
+            return next((u for u in self.units[home] if path in u.paths), None)
+
+    def _tags_in(self, home):
+        found = {}
+        try:
+            places = [home, *(d for d in home.iterdir() if d.is_dir() and DISC_DIR.match(d.name))]
+            for f in (f for d in places for f in d.iterdir()):
+                if f.suffix.lower() in AUDIO and not f.name.startswith("._") and f.is_file():
+                    try:
+                        found[f] = read_file(f)
+                    except (OSError, ValueError, mutagen.MutagenError):
+                        pass  # this is reported when it is its turn
+        except OSError:
+            pass
+        return found
+
+    def _arrived(self, path, root, ticket, entry):
+        """A file is done, one way or the other. If it was the last of its album, decide."""
+        unit = self._unit_of(path, root)
+        with self.group_lock:
+            self.open.discard(path)
+            if unit is None:
+                batch = {path: ticket} if entry is HOLD else {}
+            else:
+                held = self.held.setdefault(unit.id, {})
+                if entry is HOLD:
+                    held[path] = ticket
+                if self.open & unit.paths:
+                    return
+                batch = self.held.pop(unit.id)
+        if not batch:
+            return
+        try:
+            self._settle(unit, batch)
+        except Fatal:
+            with self.group_lock:
+                self.held.setdefault(unit.id if unit else str(path), {}).update(batch)
+            raise
+
+    def _settle(self, unit, batch):
+        """Decide about the tags of these files, and offer them to the user."""
+        songs = []
+        for p in sorted(unit.paths if unit else batch):
+            status, d = self.db.found(p) or ("", {})
+            if status in ("pending", "approved") and "tags" in d and "cands" in d:
+                decided = status == "approved" or bool(d.get("settled"))
+                songs.append(folders.Song(p, d, p in batch, decided))
+        problem = ""
+        if unit and len(songs) > 1:
+            before = {s.path: json.dumps(s.data) for s in songs}
+            try:
+                folders.settle(unit, songs, self.db.releases_in_use())
+            except Fatal:
+                raise
+            except Exception as e:
+                problem = explain(e)
+                for s in songs:
+                    s.data = json.loads(before[s.path])
+        if problem or not unit or len(songs) < 2:
+            for s in songs:
+                if s.held:
+                    folders.settle_loose(s.path, s.data)
+        entries, tally = [], []
+        songs.sort(key=lambda s: folders.in_order(s.data, s.path))
+        for s in (s for s in songs if s.held):
+            d = s.data
+            if problem:
+                d["folder_problem"] = problem
+                d["conflicts"] = [*d.get("conflicts", []), "folder"]  # look at it
+                d.pop("settled", None)  # so that the next run has another go
+            with self.db.lock:
+                if batch[s.path] and batch[s.path] in self.cancelled:
+                    continue
+                if (self.db.found(s.path) or ("",))[0] != "pending":
+                    continue
+                self.db.save(s.path, "pending", d)
+            entries.append(entry_for(s.path, d))
+            strong = "strong" if is_strong(d) else "to check"
+            tally.append(strong if d["cands"] else "no match")
+        with self.jobs.lock:
+            self.jobs.ready.extend(entries)
+            self.jobs.tally.update(tally)
 
     @staticmethod
     def _failed(retry, root, why):
@@ -1030,9 +1291,9 @@ class Session:
                 self.db.save(path, status, json.loads(data))
                 self.db.problem(path, None)
                 self.unsaved.pop(path, None)
-        entries = [(p, is_strong(json.loads(snap[1]))) for p, snap in before]
+        entries = [entry_for(p, json.loads(snap[1])) for p, snap in before]
         with self.jobs.lock:
-            rest = [entry for entry in self.jobs.ready if entry[0] not in paths]
+            rest = [entry for entry in self.jobs.ready if entry.path not in paths]
             self.jobs.ready.clear()
             self.jobs.ready.extend(entries + rest)
         if not self.args.dry_run:
@@ -1052,7 +1313,8 @@ class Session:
     # ------------------------------------------------------------ failures
     def left(self):
         """How many files nobody has looked at yet, not counting further tries."""
-        return sum(tries == 0 for _, _, (*_, tries), _ in list(self.jobs.todo.queue))
+        waiting = sum(tries == 0 for _, _, (*_, tries), _ in list(self.jobs.todo.queue))
+        return waiting + sum(len(held) for held in list(self.held.values()))
 
     def try_again(self):
         """Have another go at everything that failed."""
@@ -1063,6 +1325,13 @@ class Session:
         for path, _, d, _, _ in self.db.rows("error"):
             if path.exists() and path not in queued:
                 self.add(path, Path(d.get("root", path.parent)), path.stat())
+        with self.group_lock:  # albums that were cut off just before the end
+            stuck = [p for held in self.held.values() for p in held]
+            self.held.clear()
+            self.open.update(stuck)
+        for path in stuck:
+            root = (self.db.found(path) or ("", {}))[1].get("root", path.parent)
+            self.add(path, Path(root), path.stat(), KNOWN)
         self.jobs.resume()
         self.save()
 
@@ -1117,8 +1386,9 @@ def add_files(session):
         say(f"Not supported, ignored: {', '.join(odd[:5])}{more}", "yellow")
     done = len(dict(todo)) - len(fresh)
     say(f"{len(dict(todo))} audio files found, {done} already done, {len(fresh)} to identify.")
-    for f, root, st in fresh:
-        session.add(f, root, st)
+    # Files in the folder of an album go first, so that theirs is the copy that counts
+    fresh.sort(key=lambda item: not folder_names(item[0], item[1])[2])
+    session.start(fresh)
     return {f for f, _, _ in fresh}
 
 
@@ -1201,6 +1471,18 @@ BULK_KEYS = [
     ("?", "help"),
     ("q", "save and quit"),
 ]
+FOLDER_KEYS = [
+    ("Enter", "approve all but the marked ones"),
+    ("\u2191\u2193", "move"),
+    ("Space", "mark to check on its own"),
+    ("t", "switch names"),
+    ("a", "switch album name"),
+    ("s", "check all on their own"),
+    ("p", "play"),
+    ("z", "undo"),
+    ("?", "help"),
+    ("q", "save and quit"),
+]
 MATCH_KEYS = [
     ("Enter", "accept"),
     ("1-5", "pick"),
@@ -1210,6 +1492,7 @@ MATCH_KEYS = [
     ("m", "more"),
     ("e", "edit"),
     ("k", "keep tags"),
+    ("t", "names"),
     ("n", "no album"),
     ("x", "skip"),
     ("p", "play"),
@@ -1228,6 +1511,11 @@ HELP = [
             ),
             ("1-5", "Accept the match with that number."),
             ("n", "Accept the highlighted match, but without an album."),
+            (
+                "t",
+                "Switch between your own names and those of MusicBrainz, where they differ. "
+                "In the list of an album, a does so for the name of the album.",
+            ),
             ("k", "Keep the tags the file already has, and name and file it by them."),
             ("x", "Skip: leave this file out of the library."),
         ],
@@ -1261,26 +1549,86 @@ HELP = [
 ]
 
 
-def bulk_review(session, screen, paths):
-    """Offer a list of strong matches at once. Returns those to check one at a time."""
+def changes_text(changes, kinds=None):
+    """What is different from the tags that a file has, what to look at first."""
+    parts, added = [], []
+    for c in changes:
+        name, kind = c["field"], c["kind"]
+        if kinds and kind not in kinds:
+            continue
+        if kind == "conflict" and c["old"] == c["new"]:
+            parts.insert(0, (f"{name}: yours, not \u201c{c['other']}\u201d", "yellow"))
+        elif kind == "joined":
+            was = f"{c['old']} \u2192 {c['new']}" if c["old"] else f"+{c['new']}"
+            parts.insert(0, (f"{name}: {was}, going by the folder", "yellow"))
+        elif kind == "fill":
+            added.append(name)
+        else:
+            parts.append((f"{name}: {c['old']} \u2192 {c['new']}", ""))
+    if added:
+        parts.append((f"+{', '.join(added)}", "dim"))
+    text = Text()
+    for n, (part, style) in enumerate(parts):
+        text.append("; " if n else "", "dim").append(part, style or None)
+    return text
+
+
+def album_changes(page):
+    """What changes about the name of an album, for all of its songs."""
+    found = [c for _, d in page for c in d.get("changes") or [] if c["field"] == "album"]
+    return [c for c in found if c["kind"] in ("fix", "conflict")][:1]
+
+
+def own_changes(d):
+    """What changes about a song, without the name of the album that it is listed under."""
+    return [
+        c
+        for c in d.get("changes") or []
+        if c["field"] != "album" or c["kind"] not in ("fix", "conflict")
+    ]
+
+
+def bulk_review(session, screen, paths, unit=None):
+    """Offer a list of songs at once: strong matches, or all songs of an album (the `unit`), with
+    a mark next to those that need a look. Returns those to check one at a time."""
     jobs, page = session.jobs, [(p, session.db.load(p)) for p in paths]
-    marked, at = set(), 0
+    marked, at = {p for p, d in page if unit and not is_strong(d)}, 0
     screen.forget()
     while True:
         table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
         table.add_column("", width=1)
-        for name, ratio in (("File", 4), ("Match", 4), ("Album", 3)):
+        columns = (("File", 4), ("Match", 4), ("Album", 3), ("Changes", 4))
+        for name, ratio in (("File", 2), ("Match", 3), ("Changes", 4)) if unit else columns:
             table.add_column(name, ratio=ratio, no_wrap=True, overflow="ellipsis")
         for n, (p, d) in enumerate(page):
-            m = d["meta"]
+            m = d.get("meta") or {}
+            name = f"{m['artist']} - {m['title']}" if m else "no match"
+            if unit and m.get("track"):
+                name = f"{m['track']:02d} {name}"
             table.add_row(
                 Text("?" if p in marked else "", style="yellow"),
                 Text(p.name, style="dim"),
-                Text(f"{m['artist']} - {m['title']}"),
-                Text(describe(m), style="dim"),
+                Text(name),
+                *([] if unit else [Text(describe(m), style="dim")]),
+                changes_text(own_changes(d) if unit else d.get("changes") or []),
                 style="reverse" if n == at else "",
             )
-        screen.show(f"Your turn: {len(page)} strong matches, everything agrees", table, BULK_KEYS)
+        if unit:
+            about = page[0][1]["unit"]
+            more = sum(entry.unit == unit for entry in list(jobs.ready)) - len(page)
+            text = Text(about["title"], style="bold").append(f"  {about['found']}", "not bold dim")
+            text.append(f"  ({more} more songs after these)" if more > 0 else "", "not bold")
+            text.no_wrap, text.overflow = True, "ellipsis"
+            called = changes_text(album_changes(page))
+            called.append(" (a switches)" if "album" in page[0][1].get("take", {}) else "", "dim")
+            called.no_wrap, called.overflow = True, "ellipsis"
+            # The column is often too narrow, so show it in full for the highlighted song
+            whole = changes_text(own_changes(page[at][1]))
+            body = Group(text, called, table, whole)
+            screen.show(f"Your turn: an album of {len(page)}", body, FOLDER_KEYS)
+        else:
+            title = f"Your turn: {len(page)} strong matches, everything agrees"
+            screen.show(title, table, BULK_KEYS)
         key = screen.key()
         if key == "q":
             raise KeyboardInterrupt
@@ -1293,6 +1641,22 @@ def bulk_review(session, screen, paths):
             return set()
         elif key in ("up", "down"):
             at = max(0, min(len(page) - 1, at + (1 if key == "down" else -1)))
+        elif unit and key == "p":
+            screen.say(play(page[at][0]) or "Playing", "cyan")
+        elif unit and key == "t":
+            path, d = page[at]
+            if "names" in d.get("take", {}):
+                folders.swap(d, "names")
+                session.db.save(path, "pending", d)
+                marked.discard(path)
+                screen.say()
+            else:
+                screen.say("Its names don't differ from MusicBrainz", "yellow")
+        elif unit and key == "a":
+            if switch_album(session, unit, page):
+                screen.say()
+            else:
+                screen.say("The name of the album doesn't differ from MusicBrainz", "yellow")
         elif key == " ":
             marked ^= {page[at][0]}
             at = min(len(page) - 1, at + 1)
@@ -1300,14 +1664,29 @@ def bulk_review(session, screen, paths):
             break
     accepted = [(p, "approved", d) for p, d in page if p not in marked]
     with jobs.lock:
-        left = [entry for entry in jobs.ready if entry[0] not in paths or entry[0] in marked]
+        left = [entry for entry in jobs.ready if entry.path not in paths or entry.path in marked]
         jobs.ready.clear()
         jobs.ready.extend(left)
     if accepted:
-        label = f"accepted {len(accepted)} strong matches"
+        what = f"songs of {page[0][1]['unit']['title']}" if unit else "strong matches"
+        label = f"accepted {len(accepted)} {what}"
         session.decide(label, accepted, together=True)
-        screen.say(label.capitalize(), "green")
+        screen.say(label[0].upper() + label[1:], "green")
     return marked
+
+
+def switch_album(session, unit, page):
+    """Use the other name for an album, for all of its songs. Returns whether there is one."""
+    shown, switched = dict(page), False
+    for path in [entry.path for entry in list(session.jobs.ready) if entry.unit == unit]:
+        d = shown.get(path) or session.db.load(path)
+        if "album" in d.get("take", {}):
+            folders.swap(d, "album")
+            title = f"{d['meta']['albumartist']} - {describe({**d['meta'], 'track': None})}"
+            d["unit"]["title"] = title
+            session.db.save(path, "pending", d)
+            switched = True
+    return switched
 
 
 def play(path):
@@ -1343,6 +1722,14 @@ def file_facts_table(path, d):
         verdict = words.get(opinion["verdict"], "check failed")
         style = {"match": "green", "none": "red"}.get(opinion["verdict"], "yellow")
         facts.add_row("AI", Text(verdict, style=style).append(f": {opinion['reason']}", "dim"))
+    rows = (("check", ("conflict", "joined")), ("changes", ("fix", "fill")))
+    for name, kinds in rows if console.height >= 28 else (("changes", None),):
+        text = changes_text(d.get("changes") or [], kinds)
+        if text:
+            facts.add_row(name, text)
+    if d.get("folder_problem"):
+        why = f"couldn't compare it with its album: {d['folder_problem']}"
+        facts.add_row("problem", Text(why, style="yellow"))
     if d.get("problem"):
         facts.add_row("problem", Text(f"trying again failed: {d['problem']}", style="yellow"))
     return facts
@@ -1350,6 +1737,12 @@ def file_facts_table(path, d):
 
 def match_table(d, offset, chosen):
     shown = d["cands"][offset : offset + SHORTLIST]
+    if not shown and d.get("meta"):
+        text = Text(f"No matches. By its tags: {d['meta']['artist']} - {d['meta']['title']}\n")
+        text.append(f"{describe(d['meta'])}\n\n", "dim")
+        return text.append(
+            "Enter accepts that. Or try again (r), search (s) or edit (e).", "yellow"
+        )
     if not shown:
         return Text(
             "No matches. Try again (r), search (s), edit (e) or keep the tags (k).", "yellow"
@@ -1392,7 +1785,7 @@ def review_one(session, screen, path, d):
         screen.say(f"Accepted {name}  |  {describe(d['meta'])}", "green")
 
     def details(c):
-        return enrich(c, album_hint(d), db.releases_in_use(), t["genre"])
+        return enrich(c, album_hint(d), db.releases_in_use())
 
     def title():
         more = f", {len(jobs.ready)} more waiting" if jobs.ready else ""
@@ -1402,7 +1795,8 @@ def review_one(session, screen, path, d):
     while True:
         cands = d["cands"]
         offset = at // SHORTLIST * SHORTLIST
-        body = Group(file_facts_table(path, d), "", match_table(d, offset, at))
+        gap = [""] if console.height >= 28 or not d.get("changes") else []
+        body = Group(file_facts_table(path, d), *gap, match_table(d, offset, at))
         screen.show(title, body, MATCH_KEYS)
         a = screen.key().lower()
         screen.say()
@@ -1441,16 +1835,24 @@ def review_one(session, screen, path, d):
                 return
             elif a in ("enter", "n") or (a.isdigit() and 1 <= int(a) <= SHORTLIST):
                 i = offset + int(a) - 1 if a.isdigit() else at
-                if i >= len(cands):
+                if i >= len(cands) and (cands or a.isdigit() or not d.get("meta")):
                     continue
                 if i or not d.get("meta"):
-                    d["meta"] = screen.wait(
+                    theirs = screen.wait(
                         "Getting the album from MusicBrainz...", lambda: details(cands[i])
                     )
                     d["cands"] = [cands[i]] + cands[:i] + cands[i + 1 :]
+                    folders.pick(path, d, theirs)
                 if a == "n":
-                    d["meta"] = drop_album(d["meta"])
+                    d["meta"] = {**drop_album(d["meta"]), "date": t.get("date") or ""}
                 return accept()
+            elif a == "t":
+                part = next((p for p in ("names", "album") if p in d.get("take", {})), None)
+                if part:
+                    folders.swap(d, part)
+                    screen.say(f"Now: {d['meta']['artist']} - {d['meta']['title']}", "cyan")
+                else:
+                    screen.say("Your names don't differ from MusicBrainz", "yellow")
             elif a == "m":
                 more = screen.wait(
                     "Searching MusicBrainz more widely...",
@@ -1475,8 +1877,12 @@ def review_one(session, screen, path, d):
                     found = rank(sound + by_text(artist, name, 25), hints, d["length"], stem)
                     return found, details(found[0]) if found else None
 
-                found, meta = screen.wait("Searching MusicBrainz...", search)
-                d.update(cands=found, meta=meta, ai=None, hints=hints + d["hints"])
+                found, theirs = screen.wait("Searching MusicBrainz...", search)
+                d.update(cands=found, ai=None, hints=hints + d["hints"])
+                if found:
+                    folders.pick(path, d, theirs)
+                else:
+                    d["meta"] = None
                 at = 0
             elif a == "u":
                 link = screen.text("Link to the recording on MusicBrainz")
@@ -1489,20 +1895,12 @@ def review_one(session, screen, path, d):
 
                 def look_up():
                     r = mb("recording/" + hit[0], inc="artist-credits")
-                    c = {
-                        "id": r["id"],
-                        "title": r["title"],
-                        "artist": credit(r["artist-credit"]),
-                        "length": (r.get("length") or 0) / 1000,
-                        "fp": None,
-                        "sources": 0,
-                        "note": r.get("disambiguation") or "",
-                        "acoustid": "",
-                    }
+                    c = as_candidate(r)
                     return score(c, d["hints"], d["length"], stem), details(c)
 
-                c, d["meta"] = screen.wait("Getting it from MusicBrainz...", look_up)
+                c, theirs = screen.wait("Getting it from MusicBrainz...", look_up)
                 d["cands"], at = [c] + [x for x in cands if x["id"] != c["id"]], 0
+                folders.pick(path, d, theirs)
             elif a in ("e", "k"):
                 try:
                     own = tag_meta(path)
@@ -1619,12 +2017,27 @@ def review(session):
                 elif key == "z":
                     undo(session, screen)
                 continue
-            screen.keys = BULK_KEYS
-            fits = max(BULK, min(20, screen.room() - 3))
+            screen.keys = FOLDER_KEYS
+            fits = max(BULK, min(20, screen.room() - 7))
             with jobs.lock:
-                strong = [p for p, s in jobs.ready if s and p not in singles][:fits]
-                entry = jobs.ready.popleft() if jobs.ready and len(strong) < BULK else None
-            if len(strong) >= BULK:
+                # The songs of an album come together. Otherwise, strong matches do.
+                first = jobs.ready[0] if jobs.ready else None
+                marked = first and first.path in singles
+                albums = collections.Counter(e.unit for e in jobs.ready if e.path not in singles)
+                unit = first.unit if first and not marked and albums[first.unit] > 1 else None
+                album = [e.path for e in jobs.ready if e.unit == unit and e.path not in singles]
+                album = album[:fits] if unit else []
+                strong = [
+                    e.path
+                    for e in jobs.ready
+                    if e.strong and e.path not in singles and (not e.unit or albums[e.unit] == 1)
+                ][:fits]
+                strong = [] if album or marked else strong
+                one = not album and len(strong) < BULK
+                entry = jobs.ready.popleft() if jobs.ready and one else None
+            if album:
+                singles |= bulk_review(session, screen, album, unit)
+            elif len(strong) >= BULK:
                 singles |= bulk_review(session, screen, strong)
             elif entry:
                 path = entry[0]
@@ -1809,13 +2222,19 @@ def cmd_review(db, args, scan=False):
         raise Fatal("Reviewing needs a terminal. Use 'scan' to only identify the files.")
     session = Session(db, args)
     jobs = session.jobs
-    fresh = add_files(session) if scan else set()
-    pending = [r for r in db.rows("pending") if r[0] not in fresh]
-    waiting = [(p, is_strong(d)) for p, _, d, _, _ in pending if p.exists()]
+    pending = db.rows("pending")
+    if scan:
+        fresh = add_files(session)
+        pending = [r for r in pending if r[0] not in fresh]
+    else:
+        session.start()
+    pending = [r for r in pending if r[2].get("settled") or not r[0].exists()]
+    waiting = [entry_for(p, d) for p, _, d, _, _ in pending if p.exists()]
     if len(waiting) < len(pending):
         say(f"{len(pending) - len(waiting)} files to review are no longer there.", "yellow")
     with jobs.lock:
-        jobs.ready.extend(entry for entry in waiting if entry not in jobs.ready)
+        there = {entry.path for entry in jobs.ready}
+        jobs.ready.extend(entry for entry in waiting if entry.path not in there)
     session.save()  # anything accepted earlier that isn't in the library yet
     stopped = False
     try:
@@ -1913,6 +2332,17 @@ def cover(m):
         if img and (img[:3] == b"\xff\xd8\xff" or img[:4] == b"\x89PNG"):
             return img
     return None
+
+
+def has_art(path):
+    """Whether a file has a cover of its own, which is then left alone."""
+    f = mutagen.File(path)
+    if f is None or f.tags is None:
+        return bool(getattr(f, "pictures", None))
+    names = ("apic", "covr", "metadata_block_picture", "coverart", "cover art", "wm/picture")
+    return bool(getattr(f, "pictures", None)) or any(
+        str(k).lower().startswith(names) for k in f.tags.keys()
+    )
 
 
 def fields(m):
@@ -2226,7 +2656,8 @@ def write_copy(args, path, d, meta, part):
     try:
         shutil.copyfile(path, part)
         if not meta.get("keep"):
-            write_tags(part, meta, None if args.no_art else cover(meta))
+            wanted = not args.no_art and not has_art(part)
+            write_tags(part, meta, cover(meta) if wanted else None)
         now = mutagen.File(part)
         if now is None or abs(now.info.length - d["tags"]["length"]) > 2:
             raise ValueError("the copy failed its check")
