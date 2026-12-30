@@ -18,6 +18,8 @@ MOSTLY = 0.6  # the part of a folder that has to agree
 SOUND = 0.8  # how sure AcoustID has to be to back up a correction
 LOOK_AT = 4  # releases to compare with a folder, at most
 SLACK = 10  # seconds that a song may differ from the one on the album
+SETTLED = 2  # goes up when decisions get better, to decide again about what is not reviewed yet
+ON_ALBUM = "on this album"
 
 SONG = (
     "title artist artists artist_ids main main_id isrc mb_recording acoustid originaldate"
@@ -333,7 +335,9 @@ class Fit:
 
 
 def place(song, release, number):
-    """Which track of a release a song is: (medium, track, whether the sound says so)."""
+    """Which track of a release a song is: (medium, track, whether the sound says so).
+
+    The sound may point to several songs, so it doesn't outweigh a title that is on the album."""
     d, best = song.data, None
     tags, disc_track = d["tags"], number
     names = [h["title"] for h in d.get("hints", [])] + [cli.good(tags.get("title"))]
@@ -350,19 +354,20 @@ def place(song, release, number):
             disc, track = disc_track
             numbered = track == t.get("position") and disc in (None, medium.get("position") or 1)
             points, heard = 0, False
+            note = f"{title} {rec.get('disambiguation') or ''}"
+            titled = any(
+                cli.versions(n) == cli.versions(note)
+                and (cli.norm(n) == cli.norm(title) or is_typo(n, title))
+                for n in names
+            )
             if rec.get("id") in ids:
                 c = ids[rec["id"]]
-                points, heard = 3 + c["conf"], (c.get("fp") or 0) >= SOUND
-            elif gap is None or gap <= SLACK:
-                note = f"{title} {rec.get('disambiguation') or ''}"
-                if any(
-                    cli.versions(n) == cli.versions(note)
-                    and (cli.norm(n) == cli.norm(title) or is_typo(n, title))
-                    for n in names
-                ):
-                    points = 2
-                elif numbered and gap is not None and gap <= 3 and not cli.good(tags.get("title")):
-                    points = 1
+                points = (4 if titled else 1 if names else 3) + c["conf"]
+                heard = (c.get("fp") or 0) >= SOUND
+            elif titled and (gap is None or gap <= SLACK or numbered):
+                points = 3
+            elif numbered and gap is not None and gap <= 3 and not cli.good(tags.get("title")):
+                points = 1
             if points and numbered:
                 points += 0.5
             if points and (best is None or points > best[0]):
@@ -493,9 +498,9 @@ class Result:
 
     def note(self, name, old, new, kind, other=""):
         old, new = str(old or ""), str(new or "")
-        if old != new or kind in ("conflict", "joined"):
+        if old != new or kind in ("conflict", "joined", "kept"):
             change = {"field": name, "old": old, "new": new, "kind": kind}
-            self.changes.append({**change, "other": other} if other else change)
+            self.changes.append({**change, "other": str(other)} if other else change)
 
     @property
     def conflicts(self):
@@ -632,7 +637,7 @@ def settle_loose(path, d):
     theirs = d.pop("meta", None)
     clear(d)
     out = merge_loose(path, d, theirs)
-    d["settled"] = True
+    d["settled"] = SETTLED
     return finish(d, out, theirs or {}) if out else d
 
 
@@ -692,6 +697,7 @@ def settle(unit, songs, in_use=()):
         found += f"{sum(len(m.get('tracks') or []) for m in fit.release.get('media') or [])} tracks"
     else:
         shared, name, about = None, Choice(unit.album, "same", ""), year
+        offered = {}
         found = "not on MusicBrainz, so your tags are kept"
     taken = {
         (m.get("position") or 1, t.get("position"))
@@ -722,6 +728,7 @@ def settle(unit, songs, in_use=()):
         if fit:
             m.update(shared)
             put_on_album(s.path, m, t, spot, fit, unit, taken)
+            offered = keep_number(s.path, out, t, spot) if "title" in out.conflicts and spot else {}
             m["date"] = pick_date(year, shared["date"]) if year else shared["date"]
         else:
             by = unit.artist or m["main"]
@@ -742,7 +749,9 @@ def settle(unit, songs, in_use=()):
             d.setdefault("take", {})["album"] = {"album": name.other}
         note_place(out, t)
         finish(d, out, theirs)
-        d["unit"], d["settled"] = dict(label), True
+        if offered:
+            d["take"]["names"].update(offered)
+        d["unit"], d["settled"] = dict(label), SETTLED
 
 
 def on_track(d, theirs, spot, release):
@@ -761,7 +770,7 @@ def on_track(d, theirs, spot, release):
         d["cands"] = [known] + [c for c in d["cands"] if c is not known]
     elif not top or cli.norm(top["title"]) != cli.norm(fresh["title"]):
         c = cli.as_candidate({**track["recording"], "artist-credit": []})
-        c.update(artist=fresh["artist"], title=fresh["title"], note="on this album")
+        c.update(artist=fresh["artist"], title=fresh["title"], note=ON_ALBUM)
         c["length"] = (track.get("length") or 0) / 1000
         d["cands"] = [cli.score(c, d.get("hints", []), d["length"]), *d["cands"]]
         fresh["acoustid"] = ""
@@ -788,16 +797,34 @@ def shared_fields(unit, songs, fit):
     return shared, name
 
 
+def track_place(medium, track):
+    return {
+        "track": track["position"],
+        "tracks": medium.get("track-count") or len(medium.get("tracks") or []),
+        "disc": medium.get("position") or 1,
+        "mb_track": track["id"],
+    }
+
+
+def keep_number(path, out, t, spot):
+    """Your title is not the one of this track, so your number stays as well.
+
+    Returns the place on the album that goes with the other title."""
+    disc, track = own_number(path, t)
+    medium, found, _ = spot
+    offered = track_place(medium, found)
+    if not track or track == offered["track"]:
+        return {}
+    out.note("track", track, track, "kept", offered["track"])
+    out.meta.update(track=track, disc=disc or out.meta.get("disc"))
+    out.meta.pop("mb_track", None)
+    return offered
+
+
 def put_on_album(path, m, t, spot, fit, unit, taken):
     """Track and disc numbers. Yours are only kept if the album you had was numbered otherwise."""
     disc, track = own_number(path, t, unit.numbered)
     if spot and (fit.numbers >= 0.5 or not track):
-        medium, found, _ = spot
-        m.update(
-            track=found["position"],
-            tracks=medium.get("track-count") or len(medium.get("tracks") or []),
-            disc=medium.get("position") or 1,
-            mb_track=found["id"],
-        )
+        m.update(track_place(*spot[:2]))
     elif track and (fit.numbers < 0.5 or (disc or 1, track) not in taken):
         m.update(track=track, disc=disc)

@@ -383,6 +383,76 @@ def test_the_rest_of_the_album_knows_how_the_artist_is_spelled():
     assert usual("Bob", "Ann Lee") == ""
 
 
+def test_your_title_and_number_outweigh_another_song_with_the_same_sound(
+    music, song, run, found, monkeypatch
+):
+    """AcoustID may name several songs. One that is on the album is not better for that."""
+    music.add("first", "First", TITLES)
+    music.add("single", TITLES[1], [TITLES[1]], prefix="s")
+    album(song, TRCK="")
+    path = song("Ann Lee/First/x", TIT2=TITLES[1], TPE1="Ann Lee", TALB="First", TRCK="2")
+    by_sound = cli.by_sound
+
+    def two(p, key, digest):
+        if p != path:
+            return by_sound(p, key, digest)
+        c = {"artist": "Ann Lee", "length": 1, "note": "", "fp": 0.95, "sources": 50}
+        c["acoustid"] = "a"
+        right, wrong = (f"s-{TITLES[1]}", TITLES[1]), (f"r-{TITLES[5]}", TITLES[5])
+        return [{**c, "id": i, "title": title} for i, title in (right, wrong)], 1
+
+    monkeypatch.setattr(cli, "by_sound", two)
+    run()
+    d = found()["x"]
+    assert (d["meta"]["title"], d["meta"]["track"]) == (TITLES[1], 2)
+    assert not d["conflicts"] and cli.is_strong(d)
+
+
+def test_a_title_that_is_kept_keeps_its_number(music, song, run, found):
+    music.add("first", "First", TITLES)
+    album(song)
+    song("Ann Lee/First/x", f"r-{TITLES[5]}", TIT2="Mine", TPE1="Ann Lee", TALB="First", TRCK="5")
+    run()
+    d = found()["x"]
+    assert (d["meta"]["title"], d["meta"]["track"], d["conflicts"]) == ("Mine", 5, ["title"])
+    said = f"title kept, but MusicBrainz says \u201c{TITLES[5]}\u201d"
+    assert cli.song_changes(d).plain.startswith(said) and "track" not in cli.song_changes(d).plain
+    folders.swap(d, "names")  # the title and the number go together
+    assert (d["meta"]["title"], d["meta"]["track"]) == (TITLES[5], 6)
+    assert f"title: Mine \u2192 {TITLES[5]}; track: 5 \u2192 6" in cli.song_changes(d).plain
+    folders.swap(d, "names")
+    assert (d["meta"]["title"], d["meta"]["track"]) == ("Mine", 5)
+
+
+def test_a_mark_is_always_explained(music, song, run, found):
+    music.add("first", "First", TITLES[:4])
+    album(song, titles=TITLES[:3])
+    song("Ann Lee/First/04 - Delta Rain")
+    run()
+    d = found()["04 - Delta Rain"]
+    assert not d["conflicts"]
+    assert cli.song_changes(d).plain.startswith("not sure that it is this song")
+
+
+def test_older_decisions_are_made_again(music, song, run, found, tmp_path, monkeypatch):
+    """Without scanning, and as if the earlier decision was never there."""
+    music.add("first", "First", TITLES)
+    album(song)
+    run()
+    db = cli.DB(tmp_path / "lib")
+    (path,) = [r[0] for r in db.rows("pending") if r[0].stem == TITLES[0]]
+    d = db.load(path)
+    wrong = {**d["cands"][0], "id": f"r-{TITLES[5]}", "title": TITLES[5], "conf": 0.8}
+    d["cands"].insert(0, {**wrong, "strong": False})
+    d["meta"].update(track=6)
+    db.save(path, "pending", {**d, "settled": True})
+    monkeypatch.setattr(cli, "identify", None)  # must not be needed
+    run()
+    d = found()[TITLES[0]]
+    assert d["cands"][0]["title"] == TITLES[0]
+    assert (d["meta"]["track"], d["settled"]) == (1, folders.SETTLED)
+
+
 def test_a_mixed_folder_is_left_alone(music, song, run, found):
     music.add("first", "First", TITLES[:3])
     music.add("second", "Second", TITLES[3:])

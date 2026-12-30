@@ -1066,7 +1066,7 @@ class Session:
         undecided = [
             (p, Path(d.get("root", p.parent)), p.stat(), KNOWN)
             for p, _, d, _, _ in self.db.rows("pending")
-            if p not in new and not d.get("settled") and p.exists()
+            if p not in new and d.get("settled") != folders.SETTLED and p.exists()
         ]
         with self.group_lock:  # before the first one starts, so that nobody jumps to conclusions
             self.open.update(new, (p for p, *_ in undecided))
@@ -1112,6 +1112,9 @@ class Session:
                     return None, None
                 data = {**known_data, "tags": read_file(path)}  # an earlier version read less
                 data.pop("meta", None)
+                # As they were before an earlier decision put another one first
+                found = [c for c in data["cands"] if c["note"] != folders.ON_ALBUM]
+                data["cands"] = sorted(found, key=lambda c: (c["rejected"], -c["conf"]))
                 digest = db.hashes().get(path)
             else:
                 with doing("File", "reading its contents"):
@@ -1124,7 +1127,7 @@ class Session:
                     if known == "moved":
                         status, data = db.move(other, path, st, root)
                         if not self.args.rescan:
-                            if status == "pending" and not data.get("settled"):
+                            if status == "pending" and data.get("settled") != folders.SETTLED:
                                 return HOLD, None
                             return entry_for(path, data) if status == "pending" else None, "moved"
                 data = identify(path, root, self.args, digest, retry)
@@ -1557,7 +1560,10 @@ def changes_text(changes, kinds=None):
         if kinds and kind not in kinds:
             continue
         if kind == "conflict" and c["old"] == c["new"]:
-            parts.insert(0, (f"{name}: yours, not \u201c{c['other']}\u201d", "yellow"))
+            says = f"{name} kept, but MusicBrainz says \u201c{c['other']}\u201d"
+            parts.insert(0, (says, "yellow"))
+        elif kind == "kept" and c["old"] == c["new"]:
+            continue  # it goes with the title
         elif kind == "joined":
             was = f"{c['old']} \u2192 {c['new']}" if c["old"] else f"+{c['new']}"
             parts.insert(0, (f"{name}: {was}, going by the folder", "yellow"))
@@ -1579,13 +1585,16 @@ def album_changes(page):
     return [c for c in found if c["kind"] in ("fix", "conflict")][:1]
 
 
-def own_changes(d):
+def song_changes(d):
     """What changes about a song, without the name of the album that it is listed under."""
-    return [
-        c
-        for c in d.get("changes") or []
-        if c["field"] != "album" or c["kind"] not in ("fix", "conflict")
-    ]
+    text = Text()
+    if not is_strong(d) and not d.get("conflicts"):
+        text.append("not sure that it is this song; ", "yellow")
+    kept = ("fix", "conflict")
+    changes = d.get("changes") or []
+    return text.append_text(
+        changes_text([c for c in changes if c["field"] != "album" or c["kind"] not in kept])
+    )
 
 
 def bulk_review(session, screen, paths, unit=None):
@@ -1610,7 +1619,7 @@ def bulk_review(session, screen, paths, unit=None):
                 Text(p.name, style="dim"),
                 Text(name),
                 *([] if unit else [Text(describe(m), style="dim")]),
-                changes_text(own_changes(d) if unit else d.get("changes") or []),
+                song_changes(d) if unit else changes_text(d.get("changes") or []),
                 style="reverse" if n == at else "",
             )
         if unit:
@@ -1623,7 +1632,7 @@ def bulk_review(session, screen, paths, unit=None):
             called.append(" (a switches)" if "album" in page[0][1].get("take", {}) else "", "dim")
             called.no_wrap, called.overflow = True, "ellipsis"
             # The column is often too narrow, so show it in full for the highlighted song
-            whole = changes_text(own_changes(page[at][1]))
+            whole = song_changes(page[at][1])
             body = Group(text, called, table, whole)
             screen.show(f"Your turn: an album of {len(page)}", body, FOLDER_KEYS)
         else:
@@ -2228,7 +2237,7 @@ def cmd_review(db, args, scan=False):
         pending = [r for r in pending if r[0] not in fresh]
     else:
         session.start()
-    pending = [r for r in pending if r[2].get("settled") or not r[0].exists()]
+    pending = [r for r in pending if r[2].get("settled") == folders.SETTLED or not r[0].exists()]
     waiting = [entry_for(p, d) for p, _, d, _, _ in pending if p.exists()]
     if len(waiting) < len(pending):
         say(f"{len(pending) - len(waiting)} files to review are no longer there.", "yellow")
