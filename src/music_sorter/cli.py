@@ -5,7 +5,6 @@ music-sort - identify, review, tag and file a messy music collection.
     music-sort run   PATH... -l LIBRARY       identify and review together
     music-sort scan  PATH... -l LIBRARY       identify files (unattended)
     music-sort review -l LIBRARY              review what was scanned; saves each one
-    music-sort albums -l LIBRARY              find songs that got separated from their album
     music-sort verify PATH... -l LIBRARY      check that every file is in the library
 
 To leave out -l, save a default library once:  music-sort check -l LIBRARY
@@ -52,7 +51,7 @@ from rich.progress import Progress
 from rich.table import Table
 from rich.text import Text
 
-from music_sorter import albums, duplicates, folders, store
+from music_sorter import duplicates, folders, store
 from music_sorter.audio import audio_hash
 from music_sorter.jobs import (
     BACKOFF,
@@ -1019,7 +1018,7 @@ RETRIES = 1  # more rounds of tries for a file after a network problem, once the
 class Session:
     """One run on a library: the workers, the saving, and what the user decided."""
 
-    def __init__(self, db, args, identify=True):
+    def __init__(self, db, args):
         self.db, self.args = db, args
         self.offline = 0  # network failures in a row
         self.history = []  # decisions, for undo
@@ -1032,8 +1031,6 @@ class Session:
         self.held = {}  # album -> {path: ticket}: identified, waiting for the rest of the album
         self.saver = Saver()
         self.jobs = Jobs(self.work, WORKERS, self.counts)
-        if not identify:
-            return
         self._announce()
         for path, _, d, _, _ in db.rows("queued"):  # sent back, but not finished last time
             if path.exists():
@@ -2252,167 +2249,6 @@ def earlier_duplicates(session, screen):
     return False
 
 
-ALBUM_KEYS = [
-    ("Enter", "move the ticked songs"),
-    ("\u2191\u2193", "choose"),
-    ("Space", "tick or untick"),
-    ("x", "leave all"),
-    ("p", "play"),
-    ("z", "undo"),
-    ("?", "help"),
-    ("q", "quit"),
-]
-ALBUM_HELP = [
-    (
-        "What you see",
-        [
-            ("", "An album in your library that misses some songs, and songs that may be them."),
-            ("", "Ticked: the song's old tags, or its old folder, point to this album."),
-            ("", "Not ticked: only the title, artist and length fit."),
-        ],
-    ),
-    (
-        "Keys",
-        [
-            ("Enter", "Move the ticked songs to the album, with the right tags. Leave the rest."),
-            ("Space", "Tick or untick the highlighted song."),
-            ("x", "Leave all these songs where they are."),
-            ("p", "Play the highlighted song."),
-            ("z", "Undo the last decision. Repeat to go further back."),
-            ("q", "Quit. What you did is saved, and the rest is offered again next time."),
-        ],
-    ),
-    ("", [("", "Songs that you leave are not offered again, unless you add --rescan.")]),
-]
-
-
-def cmd_albums(db, args):
-    """Offer to move songs to the incomplete albums that they seem to belong to."""
-    if not args.dry_run and not at_terminal():
-        raise Fatal("This needs a terminal. Use --dry-run to only list the songs.")
-    session = Session(db, args, identify=False)
-    session.save()  # anything accepted earlier that isn't in the library yet
-    session.finish()
-    with Progress(console=console, transient=True) as progress:
-        task = progress.add_task("Comparing albums")
-        found, missed = albums.find(
-            db, args, lambda n, total: progress.update(task, completed=n, total=total or 1)
-        )
-    if missed:
-        say(f"{missed} albums could not be looked up. Run this again to try them.", "yellow")
-    if not found:
-        say("Found no songs that seem to belong to another album.")
-        return 1 if missed else 0
-    if args.dry_run:
-        for album in found:
-            say(f"\n{album.title}: {album.have} of {album.total} songs", "bold")
-            for s in album.strays:
-                say(f"  {'likely  ' if s.likely else 'possible'}  {s.meta['title']}")
-                say(f"            now in {s.now}; {s.why}", "dim")
-        return 0
-    try:
-        review_albums(session, found)
-    except KeyboardInterrupt:
-        say("Stopped. The rest will be offered again next time.")
-    session.finish()
-    say(f"Songs moved to their album: {session.moved}")
-    return report_failures(db) if session.unsaved else 1 if missed else 0
-
-
-def review_albums(session, found):
-    """Go through the albums. Counts the songs that move in session.moved."""
-    session.moved, moves, at = 0, [], 0
-
-    def progress():
-        text = Text(f"Album {min(at + 1, len(found))} of {len(found)}")
-        for part, style in session.counts():
-            if part and "failed" not in part:
-                text.append("  |  ", "dim").append(part, style)
-        problems = [why for why in session.unsaved.values()]
-        if problems:
-            text.append(f"  |  {len(problems)} not saved: {problems[-1]}", "bold red")
-        return Panel(text, title="Albums", title_align="left", border_style="dim"), 3
-
-    with Screen(progress) as screen:
-        while at < len(found):
-            ticked = review_album(session, screen, found[at])
-            if ticked is None:  # undo
-                if not session.history:
-                    screen.say("Nothing to undo", "yellow")
-                    continue
-                label, _ = session.undo()
-                session.moved -= moves.pop()
-                at -= 1
-                screen.say(f"Undone: {label}", "yellow")
-                continue
-            album, changes = found[at], []
-            for s in album.strays:
-                d = session.db.load(s.path)
-                if s in ticked:
-                    changes.append((s.path, "approved", {**d, "meta": s.meta}))
-                else:
-                    stay = [*d.get("stay", []), album.group]
-                    changes.append((s.path, "approved", {**d, "stay": stay}))
-            label = f"moved {len(ticked)} to {album.title}" if ticked else f"left {album.title}"
-            session.decide(label, changes, together=True)
-            session.moved += len(ticked)
-            moves.append(len(ticked))
-            at += 1
-            screen.say(label[0].upper() + label[1:], "green" if ticked else "dim")
-        while session.saver.busy:
-            screen.show("Finishing", Text("Moving the last songs..."), [])
-            screen.key(until=lambda: not session.saver.busy)
-
-
-def review_album(session, screen, album):
-    """Returns the songs to move, or None to undo."""
-    ticked, at = [s for s in album.strays if s.likely], 0
-    screen.forget()
-    while True:
-        table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
-        table.add_column("", width=1, style="green")
-        table.add_column("Track", width=5, justify="right")
-        for name in ("Song", "Now in"):
-            table.add_column(name, ratio=1, no_wrap=True, overflow="ellipsis")
-        table.add_column("Why", width=15, no_wrap=True)
-        screen.keys = ALBUM_KEYS
-        fits = max(1, screen.room() - 6)
-        first = max(0, min(at - fits // 2, len(album.strays) - fits))
-        for n, s in enumerate(album.strays[first : first + fits], first):
-            disc = f"{s.meta['disc']}-" if s.meta["discs"] > 1 else ""
-            table.add_row(
-                "\u2713" if s in ticked else "",
-                f"{disc}{s.meta['track']:02d}",
-                Text(f"{s.meta['artist']} - {s.meta['title']}"),
-                Text(str(s.now), style="dim"),
-                Text(s.why, style="" if s.likely else "yellow"),
-                style="reverse" if n == at else "",
-            )
-        have = f"You have {album.have} of {album.total} songs. These may belong here too:"
-        body = Group(Text(album.title, style="bold"), Text(have), table)
-        screen.show("Your turn", body, ALBUM_KEYS)
-        key = screen.key()
-        if key == "q":
-            raise KeyboardInterrupt
-        elif key == "?":
-            screen.help(ALBUM_HELP)
-        elif key == "z":
-            return None
-        elif key == "x":
-            return []
-        elif key == "enter":
-            return ticked
-        elif key in ("up", "down"):
-            at = max(0, min(len(album.strays) - 1, at + (1 if key == "down" else -1)))
-        elif key == " ":
-            s = album.strays[at]
-            ticked = [t for t in ticked if t is not s] if s in ticked else [*ticked, s]
-        elif key == "p":
-            s = album.strays[at]
-            there = s.path if s.path.exists() else Path(session.db.snapshot(s.path)[2] or s.path)
-            screen.say(play(there) or "Opened in your player", "dim")
-
-
 def at_terminal():
     return sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -3235,7 +3071,7 @@ def main():
     )
     version = importlib.metadata.version("music-sorter")
     ap.add_argument("--version", action="version", version=f"music-sort {version}")
-    ap.add_argument("command", choices=["check", "run", "scan", "review", "albums", "verify"])
+    ap.add_argument("command", choices=["check", "run", "scan", "review", "verify"])
     ap.add_argument("paths", nargs="*", help="files or folders to scan or verify")
     ap.add_argument("-l", "--library", help="library folder ('check' saves it as the default)")
     ap.add_argument("--key", help="AcoustID application key (remembered after first use)")
@@ -3249,7 +3085,7 @@ def main():
     ap.add_argument(
         "--rescan",
         action="store_true",
-        help="identify files again, even if done; for albums, offer declined songs again",
+        help="identify files again, even if done",
     )
     ap.add_argument("--album-min", type=int, default=ALBUM_MIN)
     ap.add_argument("--artist-min", type=int, default=ARTIST_MIN)
@@ -3268,14 +3104,14 @@ def main():
     if any(given.values()):
         saved.update({k: v for k, v in given.items() if v})
         store.save_config(saved)
-    _ui["cache"] = Cache(fresh=args.rescan and args.command != "albums")
+    _ui["cache"] = Cache(fresh=args.rescan)
     global CONTACT
     CONTACT = saved.get("contact") or CONTACT
     args.key = args.key or os.environ.get("ACOUSTID_KEY") or saved.get("key")
     args.model = args.model or saved.get("model")
     default = not args.library and saved.get("library")
     args.library = args.library or default
-    if args.ai != "off" and args.command not in ("albums", "verify"):
+    if args.ai != "off" and args.command != "verify":
         choose_model(args.model)
     try:
         if args.command == "check":
@@ -3296,8 +3132,6 @@ def main():
             return cmd_scan(db, args)
         if args.command == "verify":
             return cmd_verify(db, args)
-        if args.command == "albums":
-            return cmd_albums(db, args)
         return cmd_review(db, args, scan=args.command == "run")
     except KeyboardInterrupt:
         say("\nStopped. Progress is saved; run the same command to carry on.")

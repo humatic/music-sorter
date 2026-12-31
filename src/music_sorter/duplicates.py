@@ -23,8 +23,8 @@ def contents(path, hashes):
 
 
 def name_of(meta):
-    """The artist and title, to compare by. Unlike MusicBrainz's IDs, they stay the same if the
-    song moves to another album."""
+    """The artist and title, to compare by. Unlike MusicBrainz's IDs, they stay the same if
+    another release is chosen."""
     return " - ".join(cli.plain(x) or x.lower() for x in (meta["artist"], meta["title"]))
 
 
