@@ -548,14 +548,14 @@ def test_review_of_an_album(music, song, run, found, library, press):
         song(f"Ann Lee/First/{name}", f"r-{TITLES[3]}", TIT2=f"Tune {name}", TPE1="Ann Lee")
     run()
     # the last two are marked. Switch the names of one of them; the other comes up by itself
-    press("down", "down", "down", "t", "enter", "t", "t", "enter", "enter")
+    press("down", "down", "down", "t", "enter", "t", "t", "enter", "1", "enter")
     run("review")
     assert [Path(p).name for p in library()] == [
         "01 - Ann Lee - Alpha Dawn.wav",
         "02 - Ann Lee - Bravo Night.wav",
         "03 - Ann Lee - Charlie Moon.wav",
         "04 - Ann Lee - Delta Rain.wav",
-    ]  # and the other is the same song, so it is left out as a duplicate
+    ]  # and the other is the same song, so we are asked which one to keep
     titles = {d["meta"]["title"] for d in found("approved").values()}
     assert titles == {*TITLES[:4], "Tune two"}
 

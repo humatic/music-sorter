@@ -22,6 +22,7 @@ import base64
 import collections
 import concurrent.futures
 import difflib
+import functools
 import importlib.metadata
 import itertools
 import json
@@ -51,7 +52,7 @@ from rich.progress import Progress
 from rich.table import Table
 from rich.text import Text
 
-from music_sorter import albums, folders, store
+from music_sorter import albums, duplicates, folders, store
 from music_sorter.audio import audio_hash
 from music_sorter.jobs import (
     BACKOFF,
@@ -170,6 +171,7 @@ def mb(path, **params):
 
 
 # ---------------------------------------------------------------- text helpers
+@functools.lru_cache(100_000)
 def plain(s, guests=True):
     """Only the letters and digits, to compare names by. Without `guests`, no "feat. X"."""
     s = unicodedata.normalize("NFKD", s or "").lower().replace("&", " and ")
@@ -1025,6 +1027,7 @@ class Session:
         self.unsaved = {}  # path -> why it couldn't be saved; not tried again until asked
         self.group_lock, self.unit_lock = threading.RLock(), threading.Lock()
         self.units = {}  # folder -> its albums
+        self.later = set()  # possible duplicates that the user didn't want to choose between yet
         self.open = set()  # files that are still to be identified
         self.held = {}  # album -> {path: ticket}: identified, waiting for the rest of the album
         self.saver = Saver()
@@ -1294,7 +1297,8 @@ class Session:
                 self.db.save(path, status, json.loads(data))
                 self.db.problem(path, None)
                 self.unsaved.pop(path, None)
-        entries = [entry_for(p, json.loads(snap[1])) for p, snap in before]
+        # Not the songs that were accepted before, and had to give way to another one
+        entries = [entry_for(p, json.loads(s[1])) for p, s in before if s[0] == "pending"]
         with self.jobs.lock:
             rest = [entry for entry in self.jobs.ready if entry.path not in paths]
             self.jobs.ready.clear()
@@ -1670,15 +1674,19 @@ def bulk_review(session, screen, paths, unit=None):
             marked ^= {page[at][0]}
             at = min(len(page) - 1, at + 1)
         elif key == "enter":
-            break
-    accepted = [(p, "approved", d) for p, d in page if p not in marked]
+            chosen = {p: d for p, d in page if p not in marked}
+            accepted = without_duplicates(session, screen, chosen)
+            if accepted is not None:
+                break
     with jobs.lock:
         left = [entry for entry in jobs.ready if entry.path not in paths or entry.path in marked]
         jobs.ready.clear()
         jobs.ready.extend(left)
     if accepted:
         what = f"songs of {page[0][1]['unit']['title']}" if unit else "strong matches"
-        label = f"accepted {len(accepted)} {what}"
+        out = sum(bool(d.get("beaten_by")) for p, _, d in accepted if p in chosen)
+        label = f"accepted {len(chosen) - out} {what}"
+        label += f", left out {out} that you have already" if out else ""
         session.decide(label, accepted, together=True)
         screen.say(label[0].upper() + label[1:], "green")
     return marked
@@ -1789,9 +1797,20 @@ def review_one(session, screen, path, d):
     db, jobs = session.db, session.jobs
 
     def accept():
+        """Returns whether the user didn't change their mind."""
         name = f"{d['meta']['artist']} - {d['meta']['title']}"
-        session.decide(f"accepted {name}", [(path, "approved", d)])
-        screen.say(f"Accepted {name}  |  {describe(d['meta'])}", "green")
+        changes = without_duplicates(session, screen, {path: d})
+        if changes is None:
+            d.clear()
+            d.update(json.loads(before))
+            return False
+        out = changes[0][2].get("beaten_by")
+        session.decide(f"{'left out' if out else 'accepted'} {name}", changes)
+        if out:
+            screen.say(f"Left out {path.name}: you have {name} already", "yellow")
+        else:
+            screen.say(f"Accepted {name}  |  {describe(d['meta'])}", "green")
+        return True
 
     def details(c):
         return enrich(c, album_hint(d), db.releases_in_use())
@@ -1809,6 +1828,7 @@ def review_one(session, screen, path, d):
         screen.show(title, body, MATCH_KEYS)
         a = screen.key().lower()
         screen.say()
+        before = json.dumps(d)
         try:
             if a == "q":
                 raise KeyboardInterrupt
@@ -1854,7 +1874,8 @@ def review_one(session, screen, path, d):
                     folders.pick(path, d, theirs)
                 if a == "n":
                     d["meta"] = {**drop_album(d["meta"]), "date": t.get("date") or ""}
-                return accept()
+                if accept():
+                    return
             elif a == "t":
                 part = next((p for p in ("names", "album") if p in d.get("take", {})), None)
                 if part:
@@ -1932,7 +1953,9 @@ def review_one(session, screen, path, d):
                     continue
                 if a == "k":
                     d["meta"] = {**own, "keep": True}
-                    return accept()
+                    if accept():
+                        return
+                    continue
                 m = manual_meta(g["artist"], g["title"], g["album"], g["year"], g["genre"])
                 if g["album"] and g["album"] == own.get("album"):
                     same = ["track", "tracks", "disc", "discs"]
@@ -1940,7 +1963,8 @@ def review_one(session, screen, path, d):
                         same += ["albumartist", "albumartist_main", "va"]
                     m.update({k: own[k] for k in same if k in own})
                 d["meta"] = m
-                return accept()
+                if accept():
+                    return
         except NetError as e:
             screen.say(f"Network problem: {e}", "yellow")
 
@@ -2057,8 +2081,175 @@ def review(session):
                     with jobs.lock:
                         jobs.ready.appendleft(entry)
                     undo(session, screen)
+            elif earlier_duplicates(session, screen):
+                continue
             elif finish_line(session, screen):
                 break
+
+
+# ---------------------------------------------------------------- the same song twice
+DUPLICATE_HELP = [
+    (
+        "What you see",
+        [
+            ("", "Files that are the same recording, or have the same artist and title."),
+            (
+                "",
+                "Ticked: to be kept. At first, the one from an album, or else the best.",
+            ),
+            ("", "The others are left out. Your original files stay as they are."),
+        ],
+    ),
+    (
+        "Keys",
+        [
+            ("1-9", "Keep only the file with that number."),
+            ("b", "Keep them all. If they'd have the same name, the later one gets a (2)."),
+            ("Space", "Tick or untick the highlighted file."),
+            ("Enter", "Keep the ticked files."),
+            ("p", "Play the highlighted file."),
+            ("Esc", "Go back without choosing."),
+            ("q", "Quit. What you decided before this is saved."),
+        ],
+    ),
+]
+
+
+def choose_files(session, screen, cluster, new=()):
+    """Ask which of these files of one song to keep. Returns their paths, or None to go back."""
+    rows, at = cluster.rows, 0
+    must, ticked = duplicates.only_copies(rows), duplicates.suggest(cluster)
+    both = "both" if len(rows) == 2 else f"all {len(rows)}"
+    keys = [
+        ("1-2" if len(rows) == 2 else f"1-{min(9, len(rows))}", "keep only that one"),
+        ("b", f"keep {both}"),
+        ("Enter", "keep the ticked"),
+        ("\u2191\u2193", "move"),
+        ("Space", "tick"),
+        ("p", "play"),
+        ("Esc", "go back" if new else "decide later"),
+        ("?", "help"),
+        ("q", "save and quit"),
+    ]
+    screen.forget()
+    while True:
+        table = Table(box=None, expand=True, padding=(0, 1), header_style="dim")
+        table.add_column("", width=1, style="green")
+        table.add_column("", width=1, style="cyan")
+        table.add_column("File", ratio=1, no_wrap=True, overflow="ellipsis")
+        table.add_column("Length", justify="right", width=6)
+        table.add_column("Quality", width=13, no_wrap=True)
+        table.add_column("", width=10, no_wrap=True)
+        screen.keys = keys
+        fits = max(1, (screen.room() - 3) // 3)
+        first = max(0, min(at - fits // 2, len(rows) - fits))
+        for n, (path, _, d, lib, _) in enumerate(rows[first : first + fits], first):
+            m = d["meta"]
+            about = Text(f"{m['artist']} - {m['title']}").append(f"\n{describe(m)}", "dim")
+            folder, room = str(path), max(20, console.width - 53)
+            folder = folder if len(folder) <= room else "\u2026" + folder[1 - room :]
+            rate = round(d["tags"].get("bitrate", 0) / 1000)
+            quality = path.suffix[1:].upper() + (f" {rate} kbps" if rate else "")
+            where = (
+                "in library" if lib else "new" if path in new else "accepted" if new else "left out"
+            )
+            table.add_row(
+                "\u2713" if path in ticked else "",
+                str(n + 1) if n < 9 else "",
+                about.append(f"\n{folder}", "dim"),
+                clock(d.get("length") or d["tags"].get("length")),
+                quality,
+                where,
+                style="reverse" if n == at else "",
+            )
+        why = "They are the same recording, according to MusicBrainz."
+        if not cluster.same_recording:
+            why = "They have the same artist and title, but may be different versions."
+        screen.show(f"Your turn: keep one, or {both}?", Group(Text(why), "", table), keys)
+        key, keep = screen.key(), None
+        screen.say()
+        if key == "q":
+            raise KeyboardInterrupt
+        elif key in ("escape", "z"):
+            return None
+        elif key == "?":
+            screen.help(DUPLICATE_HELP)
+        elif key in ("up", "down"):
+            at = max(0, min(len(rows) - 1, at + (1 if key == "down" else -1)))
+        elif key == "p":
+            path, lib = rows[at][0], rows[at][3]
+            screen.say(play(path if path.exists() or not lib else lib) or "Playing", "cyan")
+        elif key == " ":
+            ticked = ticked ^ {rows[at][0]}
+        elif key == "b":
+            keep = {r[0] for r in rows}
+        elif key.isdigit() and 1 <= int(key) <= len(rows):
+            keep = {rows[int(key) - 1][0]}
+        elif key == "enter":
+            keep = ticked
+        if keep is None:
+            continue
+        lost = [p.name for p in must - keep]
+        if lost:
+            screen.say(f"The original of {lost[0]} is gone, so its copy has to stay", "yellow")
+        elif not keep:
+            screen.say("Keep at least one of them", "yellow")
+        else:
+            return keep
+
+
+def without_duplicates(session, screen, new):
+    """Have the user choose if songs that they accept, {path: data}, seem to be there already.
+
+    Returns the changes to make, or None if the user wants to go back."""
+    db, args, chosen = session.db, session.args, {}
+    if not args.keep_duplicates:
+        rows, hashes = [r for r in db.accepted() if r[0] not in new], db.hashes()
+        rows += [(p, "approved", d, *db.snapshot(p)[2:]) for p, d in new.items()]
+        for cluster in duplicates.find(rows, hashes, args.album_min, new):
+            keep = choose_files(session, screen, cluster, new)
+            if keep is None:
+                return None
+            chosen.update(duplicates.choose(cluster, keep, hashes))
+    changes = []
+    for p, d in new.items():
+        beaten_by, beside = chosen.pop(p, ({}, []))
+        changes.append((p, "approved", {**d, "beaten_by": beaten_by, "beside": beside}))
+    return changes + chosen_changes(db, chosen)
+
+
+def chosen_changes(db, chosen):
+    """What to change about songs that were accepted before."""
+    changes = []
+    for p, (beaten_by, beside) in chosen.items():
+        status, d = db.found(p) or ("", {})
+        if status == "approved":  # else it was moved or renamed while the user was thinking
+            changes.append((p, status, {**d, "beaten_by": beaten_by, "beside": beside}))
+    return changes
+
+
+def earlier_duplicates(session, screen):
+    """Ask about songs that were accepted without a choice. Returns whether there was one."""
+    db, args = session.db, session.args
+    if args.keep_duplicates:
+        return False
+    hashes = db.hashes()
+    for cluster in duplicates.find(db.accepted(), hashes, args.album_min):
+        paths = frozenset(r[0] for r in cluster.rows)
+        if paths in session.later:
+            continue
+        keep = choose_files(session, screen, cluster)
+        if keep is None:
+            session.later.add(paths)
+            screen.say("Left as it is. You can choose in another run", "yellow")
+        else:
+            changes = chosen_changes(db, duplicates.choose(cluster, keep, hashes))
+            meta = cluster.rows[0][2]["meta"]
+            label = f"kept {len(keep)} of {len(paths)} files of {meta['artist']} - {meta['title']}"
+            session.decide(label, changes, together=True)
+            screen.say(label[0].upper() + label[1:], "green")
+        return True
+    return False
 
 
 ALBUM_KEYS = [
@@ -2616,16 +2807,16 @@ def plan_library(db, args, skip=()):
     for p, s, _, lib, built in db.rows("duplicate"):  # stand in for the file they equal
         if hashes[p] in originals:
             rows.append((p, s, originals[hashes[p]][2], lib, built))
-    groups = same_songs(rows, hashes, args.album_min)
-    chosen, dupes, steps = [], [], []
-    for group in groups:
-        keep = one_per_song(group, args.keep_duplicates)
+    out = duplicates.left_out(rows, hashes)
+    out = {p: by for p, by in out.items() if p not in duplicates.only_copies(rows)}
+    chosen, dupes = [], [(r, out[r[0]]) for r in rows if r[0] in out]
+    for group in same_songs([r for r in rows if r[0] not in out], hashes, args.album_min):
+        keep = []
+        for part in duplicates.wanted_apart(group, hashes):
+            keep += one_per_song(part, args.keep_duplicates)
         chosen += keep
-        for r in group:
-            if r not in keep:
-                dupes.append((r[0], keep[0][0]))
-                if r[3]:
-                    steps.append(Step("drop", r[0], r[2], Path(r[3]), None, "", r[4]))
+        dupes += [(r, keep[0][0]) for r in group if r not in keep]
+    steps = [Step("drop", r[0], r[2], Path(r[3]), None, "", r[4]) for r, _ in dupes if r[3]]
     chosen.sort(key=lambda r: str(r[0]))
 
     folders = plan_layout(
@@ -2634,23 +2825,34 @@ def plan_library(db, args, skip=()):
         args.artist_min,
     )
     ours = {os.path.normcase(lib).lower() for *_, lib, _ in rows if lib}
-    taken = set()
-    for p, _, d, old, built in chosen:
+    sigs = {r[0]: json.dumps(r[2]["meta"], sort_keys=True) for r in chosen}
+    # Copies that can't be replaced now stay where they are, so nobody else can go there
+    stuck = {
+        r[0]: r[3].lower()
+        for r in chosen
+        if r[0] in skip and r[3] and r[4] != sigs[r[0]] and Path(r[3]).exists()
+    }
+    taken = set(stuck.values())
+
+    def first_come(r):  # a song that has its name keeps it, and a new one gets the "(2)"
+        return r[3] != str(db.lib / folders[str(r[0])]), not r[3], str(r[0])
+
+    for p, _, d, old, built in sorted(chosen, key=first_come):
         want = db.lib / folders[str(p)]
         dest, n = want, 2
-        while str(dest).lower() in taken or (
+        while (str(dest).lower() in taken and str(dest).lower() != stuck.get(p)) or (
             dest.exists() and os.path.normcase(str(dest)).lower() not in ours
         ):
             dest, n = want.with_name(f"{want.stem} ({n}){want.suffix}"), n + 1
         taken.add(str(dest).lower())
-        sig = json.dumps(d["meta"], sort_keys=True)
+        sig = sigs[p]
         if old and Path(old).exists() and built == sig:
             if str(dest) != old:
                 steps.append(Step("move", p, d, Path(old), dest, sig, built))
         elif p not in skip:
             steps.append(Step("copy", p, d, Path(old) if old else None, dest, sig, built))
     tree = collections.Counter(str(f.parent) for f in folders.values())
-    return Plan(len(chosen), tree, steps, dupes)
+    return Plan(len(chosen), tree, steps, [(r[0], other) for r, other in dupes])
 
 
 def scratch(db):
@@ -2691,7 +2893,7 @@ def apply_plan(db, args, plan, step=lambda text: None):
     for stray in tmp.glob("new-*"):  # from a run that was cut off
         stray.unlink()
     # Clear every file that is changing place out of the way first, so swaps can't collide.
-    ready = []
+    ready, back = [], []
     for n, s in enumerate(plan.steps):
         part = None
         if s.kind == "drop":
@@ -2723,11 +2925,17 @@ def apply_plan(db, args, plan, step=lambda text: None):
                     part.unlink()  # superseded copy we made earlier
         except Exception as e:
             failed[s.path] = explain(e)
-            if part and part.exists() and not s.old.exists():  # put it back
-                s.old.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(part, s.old)
-                db.placed(s.path, s.old, s.built)
+            if part and part.exists():
+                back.append((s, part))
             db.problem(s.path, f"not saved: {failed[s.path]}")
+    for s, part in back:  # only now, because another song may have needed the place
+        there, n = s.old, 2
+        while there.exists():
+            there, n = s.old.with_name(f"{s.old.stem} ({n}){s.old.suffix}"), n + 1
+        there.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(part, there)
+        db.placed(s.path, there, s.built)
+        db.problem(s.path, f"not saved: {failed[s.path]}")
     for folder in [*left, tmp]:
         prune(db, folder)
     return added, failed
@@ -2786,7 +2994,7 @@ def show_plan(db, args):
     path = store.home() / "plan.txt"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if plan.dupes:
-        say(f"{len(plan.dupes)} duplicates left out (use --keep-duplicates to include them).")
+        say(f"{len(plan.dupes)} duplicates left out.")
     say(f"Full list: {path}")
 
 
@@ -2829,6 +3037,8 @@ def verify_file(path, known):
                 why = check_copy(path, lib_path, data["meta"])
                 if why is None:
                     return None
+            elif status == "approved" and data.get("beaten_by") and not problem:
+                why = "you kept another version of this song, not this one"
             elif status == "approved":
                 why = problem or "another version of this song is in the library, not this one"
             elif status != "duplicate":
@@ -3043,7 +3253,11 @@ def main():
     )
     ap.add_argument("--album-min", type=int, default=ALBUM_MIN)
     ap.add_argument("--artist-min", type=int, default=ARTIST_MIN)
-    ap.add_argument("--keep-duplicates", action="store_true")
+    ap.add_argument(
+        "--keep-duplicates",
+        action="store_true",
+        help="keep every version of a song, without asking",
+    )
     ap.add_argument("--no-art", action="store_true", help="don't download cover art")
     ap.add_argument("--dry-run", action="store_true", help="review without saving; show the plan")
     args = ap.parse_intermixed_args()  # paths may come after the options

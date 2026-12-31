@@ -1,4 +1,5 @@
 import itertools
+import sys
 import time
 import wave
 from types import SimpleNamespace
@@ -79,3 +80,41 @@ def press(monkeypatch):
     monkeypatch.setattr(cli, "Screen", Scripted)
     monkeypatch.setattr(cli, "at_terminal", lambda: True)
     return script
+
+
+@pytest.fixture
+def songs(monkeypatch, tmp_path, make_wav):
+    """Makes files that are identified by name: "Artist - Title.wav"."""
+
+    def by_sound(path, key, digest):
+        artist, title = path.stem.split(" - ")
+        c = {"id": path.stem, "title": title, "artist": artist, "length": 1, "note": ""}
+        return [{**c, "fp": 0.95, "sources": 50, "acoustid": "a"}], 1
+
+    def enrich(c, *args):
+        return {**cli.manual_meta(c["artist"], c["title"]), "mb_recording": c["id"]}
+
+    monkeypatch.setattr(cli, "by_sound", by_sound)
+    monkeypatch.setattr(cli, "enrich", enrich)
+    monkeypatch.setattr(cli, "RETRIES", 2)
+    return lambda *names: [make_wav(tmp_path / "in" / f"{name}.wav") for name in names]
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path):
+    def run(command="run", *flags):
+        paths = [tmp_path / "in"] if command in ("run", "scan") else []
+        argv = ["music-sort", command, *paths, "-l", tmp_path / "lib", "--ai", "off", *flags]
+        monkeypatch.setattr(sys, "argv", [str(a) for a in argv])
+        return cli.main()
+
+    return run
+
+
+@pytest.fixture
+def library(tmp_path):
+    def files():
+        lib = tmp_path / "lib"
+        return sorted(str(f.relative_to(lib)) for f in lib.rglob("*") if f.is_file())
+
+    return files

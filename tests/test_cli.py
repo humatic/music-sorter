@@ -81,7 +81,7 @@ def test_review_starts_before_identifying_ends(monkeypatch, tmp_path, make_wav, 
     original = cli.review_one
     monkeypatch.setattr(cli, "by_sound", by_sound)
     monkeypatch.setattr(cli, "review_one", review_one)
-    press("enter", "enter", "enter")
+    press("enter", "enter", "b", "enter")
     run(monkeypatch, "run", tmp_path / "in", "-l", tmp_path / "lib", "--ai", "off", "--dry-run")
     assert len(cli.DB(tmp_path / "lib").rows("approved")) == 2
 
@@ -110,7 +110,7 @@ def test_strong_matches_are_offered_together(monkeypatch, tmp_path, make_wav, on
     lib = tmp_path / "lib"
     run(monkeypatch, "scan", tmp_path / "in", "-l", lib, "--ai", "off")
     press("down", " ", "enter", "x", "enter")  # mark number 2, approve the rest; then skip it
-    run(monkeypatch, "review", "-l", lib, "--ai", "off")
+    run(monkeypatch, "review", "-l", lib, "--ai", "off", "--keep-duplicates")
     db = cli.DB(lib)
     assert len(db.rows("approved")) == 5
     assert [r[0].parent.name for r in db.rows("skipped")] == ["1"]

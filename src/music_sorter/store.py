@@ -228,6 +228,17 @@ class DB(Database):
         )
         return [(Path(p), s, json.loads(d), lib, b) for p, s, d, lib, b in found]
 
+    def accepted(self):
+        """The approved rows, with only what it takes to compare them. Much faster than all."""
+        parts = ("meta", "tags", "length", "beaten_by", "beside")
+        wanted = ",".join(f"'$.{part}'" for part in parts)
+        found = self.run(
+            f"SELECT path,status,json_extract(data,{wanted}),lib_path,built "
+            "FROM files WHERE library=? AND status='approved' ORDER BY path",
+            self.name,
+        )
+        return [(Path(p), s, dict(zip(parts, json.loads(d))), lib, b) for p, s, d, lib, b in found]
+
     def hashes(self):
         rows = self.run("SELECT path,hash FROM files WHERE library=?", self.name)
         return {Path(p): digest for p, digest in rows}

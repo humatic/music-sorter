@@ -66,6 +66,16 @@ time; the same command carries on where you left off. The keys are at the bottom
 
 Each song is copied, tagged and filed as soon as you accept it, and `z` undoes that.
 
+## Songs that you have twice
+
+If a song that you accept seems to be in your library already, you choose what to keep: one, the other or
+both. The files are shown with their length, quality and folder, and `p` plays them. This happens if they
+are the same recording, or if they have the same artist and title. If you keep both and they would have the
+same name, the later one gets a `(2)`.
+
+You aren't asked about exact copies, which are filed once, or about a song that is on two albums that you
+have, as both albums keep theirs. Add `--keep-duplicates` to keep everything without being asked.
+
 ## Your own tags and folders
 
 Songs that were in one folder, under one album, are compared with MusicBrainz together and offered as one
